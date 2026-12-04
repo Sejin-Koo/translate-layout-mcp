@@ -1,0 +1,419 @@
+"""PDF — 글 덩어리 꺼내기와 번역문 다시 넣기 (PyMuPDF)."""
+from __future__ import annotations
+
+import os
+import re
+from collections import Counter
+from pathlib import Path
+
+import pymupdf
+
+from .markup import esc, plain, to_html
+
+FONT_DIR = str(Path(__file__).resolve().parents[1] / "fonts")
+LETTER = re.compile(r"[A-Za-zÀ-ɏͰ-ϿЀ-ӿ가-힣぀-ヿ一-鿿]")
+CJK = re.compile(r"[가-힣぀-ヿ一-鿿]")
+ONLY_REF = re.compile(r"^\s*(https?://\S+|www\.\S+|\S+@\S+\.\S+|doi:\s*\S+|10\.\d{4,}/\S+)\s*$", re.I)
+
+
+def _hex(c: int) -> str:
+    return "#%06X" % (c & 0xFFFFFF)
+
+
+def _style(span) -> tuple:
+    f = span.get("flags", 0)
+    name = span.get("font", "")
+    bold = bool(f & 16) or bool(re.search(r"bold|black|heavy|semibold|-(7|8|9)00", name, re.I))
+    ital = bool(f & 2) or bool(re.search(r"italic|oblique", name, re.I))
+    sup = bool(f & 1)
+    return (round(span.get("size", 0) * 2) / 2, span.get("color", 0), bold, ital, sup)
+
+
+def open_doc(data: bytes, name: str = "") -> pymupdf.Document:
+    return pymupdf.open(stream=data, filetype="pdf")
+
+
+ROT = {(1, 0): 0, (0, -1): 90, (-1, 0): 180, (0, 1): 270}
+
+
+def _frame(r, rot) -> pymupdf.Rect:
+    """글 방향을 가로쓰기로 돌린 좌표(읽는 방향 = x, 줄이 쌓이는 방향 = y)."""
+    x0, y0, x1, y1 = r
+    if rot == 90:
+        return pymupdf.Rect(-y1, x0, -y0, x1)
+    if rot == 270:
+        return pymupdf.Rect(y0, -x1, y1, -x0)
+    if rot == 180:
+        return pymupdf.Rect(-x1, -y1, -x0, -y0)
+    return pymupdf.Rect(x0, y0, x1, y1)
+
+
+def _base_line(o, rot) -> float:
+    x, y = o
+    return {90: x, 270: -x, 180: -y}.get(rot, y)
+
+
+def _line_rot(l) -> int:
+    return ROT.get((round(l["dir"][0]), round(l["dir"][1])), 0)
+
+
+def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
+    lines = [l for l in lines if any(s["text"].strip() for s in l["spans"])]
+    if not lines:
+        return None
+    rot = Counter(_line_rot(l) for l in lines).most_common(1)[0][0]
+    lines = sorted(lines, key=lambda l: (round(_frame(l["bbox"], rot).y0, 0), _frame(l["bbox"], rot).x0))
+    spans = [s for l in lines for s in l["spans"] if s["text"].strip()]
+    cnt = Counter()
+    for sp in spans:
+        cnt[_style(sp)] += len(sp["text"].strip())
+    base = cnt.most_common(1)[0][0]
+    size, color, bold, ital, _ = base
+    colors: dict[str, str] = {}
+    ckey: dict[int, str] = {}
+    fb = pymupdf.Rect()
+    for l in lines:
+        fb |= _frame(l["bbox"], rot)
+    out, prev, steps = [], None, []
+    for l in lines:
+        lsp = [sp for sp in l["spans"] if sp["text"]]
+        lb = _frame(l["bbox"], rot)
+        if prev is not None:
+            if abs(lb.y0 - prev.y0) < 0.3 * size:  # 같은 줄에 이어진 조각
+                out.append(" ")
+            else:
+                steps.append(lb.y0 - prev.y0)
+                gap = lb.y0 - prev.y1
+                indent = lb.x0 - fb.x0
+                new_para = gap > 0.9 * size or (indent > 0.8 * size and prev.x1 < fb.x1 - 2 * size)
+                last = plain(out[-1]) if out else ""
+                if new_para:
+                    out.append("\n")
+                elif last.endswith("-") and lsp[0]["text"][:1].islower():
+                    out[-1] = out[-1][:-1]
+                elif last and not last.endswith(" ") and not (CJK.search(last[-1:]) and CJK.search(lsp[0]["text"][:1])):
+                    out.append(" ")
+        base_y = _base_line(max(lsp, key=lambda z: z["size"])["origin"], rot)
+        for sp in lsp:
+            st = _style(sp)
+            if not st[4] and sp["size"] < 0.8 * size and _base_line(sp["origin"], rot) < base_y - 0.12 * size:
+                st = st[:4] + (True,)
+            txt = esc(sp["text"])
+            if not sp["text"].strip():
+                out.append(txt)
+                continue
+            wraps = []
+            if st[4] and not base[4]:
+                wraps.append("sup")
+            if st[2] and not bold:
+                wraps.append("b")
+            if st[3] and not ital:
+                wraps.append("i")
+            if st[1] != color:
+                if st[1] not in ckey:
+                    ckey[st[1]] = f"c{len(ckey) + 1}"
+                    colors[ckey[st[1]]] = _hex(st[1])
+                wraps.append(ckey[st[1]])
+            for w in wraps:
+                txt = f"<{w}>{txt}</{w}>"
+            out.append(txt)
+        prev = lb if prev is None or abs(lb.y0 - prev.y0) >= 0.3 * size else prev | lb
+    text = re.sub(r"</(\w+)><\1>", "", "".join(out))  # 같은 서식이 이어진 조각을 합친다
+    text = re.sub(r"[ \t]+\n", "\n", re.sub(r" {2,}", " ", text)).strip()
+    bb = pymupdf.Rect(bbox) if bbox else pymupdf.Rect()
+    if not bbox:
+        for l in lines:
+            bb |= pymupdf.Rect(l["bbox"])
+    pt = plain(text)
+    lh = None
+    if steps:
+        gs = sorted(steps)
+        lh = round(gs[len(gs) // 2] / max(size, 1), 2)
+    kind = kind_hint
+    if kind == "body" and any(r.contains(bb) for r in img_rects):
+        kind = "figure_text"
+    align = "left"
+    fl = [_frame(l["bbox"], rot) for l in lines]
+    if len(fl) >= 2:
+        xs0, xs1 = [r.x0 for r in fl], [r.x1 for r in fl]
+        cx = [(a + c) / 2 for a, c in zip(xs0, xs1)]
+        if max(xs0) - min(xs0) > 3 and max(cx) - min(cx) < 2:
+            align = "center"
+        elif max(xs1) - min(xs1) < 1.5 and max(xs0) - min(xs0) > 3:
+            align = "right"
+    return {
+        "id": sid, "page": pno + 1, "kind": kind, "rot": rot,
+        "translate": bool(LETTER.search(pt)) and not ONLY_REF.match(pt),
+        "bbox": [round(v, 2) for v in bb], "size": size, "color": _hex(color), "bold": bold, "italic": ital,
+        "lh": lh, "align": align, "colors": colors, "text": text, "chars": len(pt),
+    }
+
+
+def _table_like(b) -> bool:
+    """한 블록에 읽는 방향 범위가 서로 겹치지 않는 줄이 섞여 있으면(표의 여러 칸이 한 블록으로 묶임) 표로 본다."""
+    ls = [l for l in b["lines"] if any(sp["text"].strip() for sp in l["spans"])]
+    if len(ls) < 2:
+        return False
+    fr = [(_frame(l["bbox"], _line_rot(l)), max(sp["size"] for sp in l["spans"])) for l in ls]
+    for i in range(len(fr)):
+        for j in range(i + 1, len(fr)):
+            a, sa = fr[i]
+            c, _ = fr[j]
+            if c.x0 - a.x1 > 0.8 * sa or a.x0 - c.x1 > 0.8 * sa:
+                return True
+    return False
+
+
+def _center_in(l, r) -> bool:
+    b = pymupdf.Rect(l["bbox"])
+    return r.contains(pymupdf.Point((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2))
+
+
+def _split_line(l) -> list[dict]:
+    """한 줄 안에서 글자 사이가 크게 벌어진 곳(표의 옆 칸)을 나눈다."""
+    rot = _line_rot(l)
+    groups, cur, last = [], [], None
+    for sp in l["spans"]:
+        f = _frame(sp["bbox"], rot)
+        if cur and sp["text"].strip() and last is not None and f.x0 - last > 1.5 * sp["size"]:
+            groups.append(cur)
+            cur = []
+        cur.append(sp)
+        if sp["text"].strip():
+            last = f.x1
+    if cur:
+        groups.append(cur)
+    out = []
+    for g in groups:
+        bb = pymupdf.Rect()
+        for sp in g:
+            bb |= pymupdf.Rect(sp["bbox"])
+        out.append({"bbox": tuple(bb), "dir": l["dir"], "spans": g})
+    return out
+
+
+def _table_clusters(lines) -> list[list[dict]]:
+    """표 영역의 줄을 칸 단위로 묶는다 — 읽는 방향 범위가 겹치고 줄 간격이 가까우면 같은 칸."""
+    parts = [p for l in lines for p in _split_line(l) if any(sp["text"].strip() for sp in p["spans"])]
+    parts.sort(key=lambda p: (_frame(p["bbox"], _line_rot(p)).y0, _frame(p["bbox"], _line_rot(p)).x0))
+    clusters: list[list[dict]] = []
+    boxes: list[pymupdf.Rect] = []
+    for p in parts:
+        rot = _line_rot(p)
+        f = _frame(p["bbox"], rot)
+        size = max(sp["size"] for sp in p["spans"])
+        hit = None
+        for i in range(len(clusters) - 1, -1, -1):
+            if _line_rot(clusters[i][0]) != rot:
+                continue
+            c = boxes[i]
+            ov = min(c.x1, f.x1) - max(c.x0, f.x0)
+            if ov > 0 and -0.3 * size < f.y0 - c.y1 < 0.6 * size:
+                hit = i
+                break
+        if hit is None:
+            clusters.append([p])
+            boxes.append(f)
+        else:
+            clusters[hit].append(p)
+            boxes[hit] |= f
+    return clusters
+
+
+def extract(data: bytes) -> dict:
+    """쪽마다 글 덩어리를 꺼낸다. 덩어리 = PyMuPDF 글 블록(대개 문단·제목·캡션 하나), 표는 칸 하나."""
+    doc = open_doc(data)
+    segs, pages, scanned = [], [], []
+    for pno, page in enumerate(doc):
+        d = page.get_text("dict")
+        pr = page.rect
+        area = pr.width * pr.height
+        pages.append({"no": pno + 1, "w": round(pr.width, 2), "h": round(pr.height, 2), "rotation": page.rotation})
+        img_rects = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()
+                     if pymupdf.Rect(i["bbox"]).get_area() > 0.02 * area]
+        blocks = [b for b in d["blocks"] if b.get("type") == 0]
+        all_lines = [l for b in blocks for l in b["lines"] if any(sp["text"].strip() for sp in l["spans"])]
+        if not all_lines and img_rects:
+            scanned.append(pno + 1)
+        n = 0
+        tab_blocks = [b for b in blocks if _table_like(b)]
+        region: dict[int, pymupdf.Rect] = {}
+        for b in tab_blocks:
+            rot = Counter(_line_rot(l) for l in b["lines"]).most_common(1)[0][0]
+            region[rot] = region.get(rot, pymupdf.Rect()) | pymupdf.Rect(b["bbox"])
+        for rot, reg in region.items():
+            pool = [l for b in tab_blocks for l in b["lines"] if _line_rot(l) == rot]
+            for cl in _table_clusters(pool):
+                seg = _make_seg(cl, f"p{pno + 1}-{n + 1}", pno, "table", img_rects)
+                if seg:
+                    seg["region"] = [round(v, 2) for v in reg]
+                    n += 1
+                    segs.append(seg)
+        for b in blocks:
+            if b in tab_blocks:
+                continue
+            seg = _make_seg(b["lines"], f"p{pno + 1}-{n + 1}", pno, "body", img_rects)
+            if seg:
+                n += 1
+                segs.append(seg)
+    # 제목 추정: 본문 크기 중앙값보다 1.25배 이상 큰 덩어리
+    wc = Counter()
+    for sg in segs:
+        if sg["kind"] == "body":
+            wc[sg["size"]] += sg["chars"]
+    med = wc.most_common(1)[0][0] if wc else 10
+    for s in segs:
+        if s["kind"] == "body" and s["size"] >= 1.2 * med and s["chars"] < 400:
+            s["kind"] = "heading"
+    _mark_repeats(segs, len(pages))
+    return {"pages": pages, "segments": segs, "scanned_pages": scanned, "body_size": med}
+
+
+def _mark_repeats(segs, npages):
+    """여러 쪽에 되풀이되는 머리말·꼬리말(같은 글, 비슷한 위치)."""
+    if npages < 3:
+        return
+    key = Counter((re.sub(r"\d+", "#", plain(s["text"])), round(s["bbox"][1] / 20)) for s in segs)
+    for s in segs:
+        if key[(re.sub(r"\d+", "#", plain(s["text"])), round(s["bbox"][1] / 20))] >= max(3, npages // 2):
+            s["kind"] = "header_footer"
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", plain(s)).strip()
+
+
+def _unframe(f, rot) -> pymupdf.Rect:
+    X0, Y0, X1, Y1 = f
+    if rot == 90:
+        return pymupdf.Rect(Y0, -X1, Y1, -X0)
+    if rot == 270:
+        return pymupdf.Rect(-Y1, X0, -Y0, X1)
+    if rot == 180:
+        return pymupdf.Rect(-X1, -Y1, -X0, -Y0)
+    return pymupdf.Rect(X0, Y0, X1, Y1)
+
+
+def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
+    """번역문이 들어갈 자리(글 방향 기준). 아래로는 바로 아래 덩어리 앞까지, 한 줄짜리 왼쪽 정렬 글과
+    표 칸은 오른쪽으로 옆 덩어리(없으면 글 영역·표 끝) 앞까지 늘린다."""
+    rot = seg.get("rot", 0)
+    r = _frame(seg["bbox"], rot)
+    same = [o for o in segs_on_page if o is not seg and o.get("rot", 0) == rot]
+    fr = [(o, _frame(o["bbox"], rot)) for o in same]
+    bound = _frame(page_rect, rot)
+    if seg.get("region"):
+        reg = _frame(seg["region"], rot)
+        bottom, right = reg.y1 - 1, reg.x1 - 1
+        regr = pymupdf.Rect(seg["region"])
+        fr = [(o, f) for o, f in fr if pymupdf.Rect(o["bbox"]).intersects(regr)]
+    else:
+        bottom = bound.y1 - 20
+        right = max([f.x1 for _, f in fr] + [r.x1])
+    for _, f in fr:
+        if f.y0 >= r.y1 - 1 and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:
+            bottom = min(bottom, f.y0 - (1 if seg.get("region") else 2))
+    x1 = r.x1 + 1
+    if seg.get("region") or (seg.get("lh") is None and seg.get("align") == "left"):
+        for _, f in fr:
+            if f.x0 >= r.x1 - 1 and min(f.y1, r.y1) - max(f.y0, r.y0) > 1:
+                right = min(right, f.x0 - 3)
+        x1 = max(x1, right)
+    y1 = max(r.y1, bottom) if seg.get("kind") != "header_footer" else r.y1 + 0.3 * seg["size"]
+    if seg.get("lh") is None:
+        y1 = max(y1, r.y0 + seg["size"] * 1.3)
+    return _unframe(pymupdf.Rect(r.x0, r.y0, x1, y1), rot)
+
+
+CSS_BASE = """
+@font-face {font-family: tl; src: url(NotoSansKR-Regular.ttf);}
+@font-face {font-family: tl; src: url(NotoSansKR-Bold.ttf); font-weight: bold;}
+* {font-family: tl; margin: 0; padding: 0;}
+p {margin: 0;}
+"""
+
+
+def _css(s) -> str:
+    lh = min(max(s.get("lh") or 1.2, 1.15), 1.9)
+    return CSS_BASE + (
+        f"p {{font-size:{s['size']}pt; line-height:{lh}; color:{s['color']}; text-align:{s['align']};"
+        f"{'font-weight:bold;' if s['bold'] else ''}{'font-style:italic;' if s['italic'] else ''}}}")
+
+
+def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all_text: bool = False) -> dict:
+    """쪽마다 넣을 글과 자리. all_text=True면 번역이 없거나 원문과 같은 덩어리도 원문으로 넣는다(Word·PPT용)."""
+    keep_words = target_lang.lower().startswith("ko")
+    by_page: dict[int, list] = {}
+    for s in segs:
+        by_page.setdefault(s["page"], []).append(s)
+    out = {}
+    for pno, page in enumerate(doc):
+        items = by_page.get(pno + 1, [])
+        rows = []
+        for s in items:
+            t = tr.get(s["id"])
+            changed = t is not None and _norm(t) != _norm(s["text"])
+            if not changed and not all_text:
+                continue
+            body = to_html(t if changed else s["text"], s.get("colors", {}), keep_words and changed, s["color"])
+            rows.append({"seg": s, "room": _room(s, items, page.cropbox), "html": body, "css": _css(s), "changed": changed})
+        out[pno] = rows
+    return out
+
+
+def measure(doc, pl: dict) -> None:
+    """각 자리에 글이 들어갈 때의 축소 비율·넘침을 잰다(빈 쪽에 그려 보고 버림)."""
+    arch = pymupdf.Archive(FONT_DIR)
+    scratch = pymupdf.open()
+    for pno, rows in pl.items():
+        cb = doc[pno].cropbox
+        pg = scratch.new_page(width=cb.width, height=cb.height)
+        for r in rows:
+            spare, scale = pg.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch, scale_low=0.5,
+                                             rotate=r["seg"].get("rot", 0))
+            r["spare"], r["scale"] = spare, scale
+
+
+def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = "ko") -> tuple[bytes, dict]:
+    """번역문을 원문 자리에 넣은 PDF와 점검 결과."""
+    doc = open_doc(data)
+    arch = pymupdf.Archive(FONT_DIR)
+    pl = plan(doc, segs, tr, target_lang)
+    report = {"placed": 0, "shrunk": [], "overflow": []}
+    for pno, page in enumerate(doc):
+        rows = pl.get(pno) or []
+        if not rows:
+            continue
+        rects = [pymupdf.Rect(r["seg"]["bbox"]) + (0.3, 0.3, -0.3, -0.3) for r in rows]
+        for rc in rects:
+            page.add_redact_annot(rc, fill=False)
+        for ln in list(page.get_links()):
+            if any(pymupdf.Rect(ln["from"]).intersects(rc) for rc in rects):
+                page.delete_link(ln)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                              text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        for r in rows:
+            spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch, scale_low=0.5,
+                                               rotate=r["seg"].get("rot", 0))
+            report["placed"] += 1
+            if spare < 0:
+                report["overflow"].append(r["seg"]["id"])
+            elif scale < 0.97:
+                report["shrunk"].append({"id": r["seg"]["id"], "scale": round(scale, 2)})
+    report["same_as_source"] = sum(1 for s in segs if s["id"] in tr and _norm(tr[s["id"]]) == _norm(s["text"]))
+    doc.subset_fonts()
+    return doc.tobytes(garbage=4, deflate=True), report
+
+
+def page_backgrounds(data: bytes, dpi: int = 150) -> list[bytes]:
+    """쪽마다 글자를 모두 지운 그림(선·도형·사진은 남김) — Word·PPT 배경용."""
+    doc = open_doc(data)
+    out = []
+    for page in doc:
+        for b in page.get_text("dict")["blocks"]:
+            if b.get("type") == 0:
+                page.add_redact_annot(pymupdf.Rect(b["bbox"]), fill=False)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                              text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        out.append(page.get_pixmap(dpi=dpi).tobytes("png"))
+    return out

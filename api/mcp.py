@@ -1,0 +1,589 @@
+"""translate-layout-mcp — 원문 배치를 유지한 문서 번역 MCP 서버(Vercel 파이썬 함수, ASGI).
+
+흐름: doc_open(문서 열기) → doc_segments(번역할 글 덩어리 받기) → doc_put(번역문 넣기, 여러 번)
+      → doc_build(파일 만들기 + 점검 결과) → 받기 주소로 내려받기.
+번역 자체는 이 서버를 부르는 모델이 한다(서버는 글을 꺼내고 다시 넣는 일만).
+
+- 전송: Streamable HTTP의 JSON 응답(POST /api/mcp). 무상태.
+- 게이트: ?k=<게이트키>. MCP_GATE_KEYS(쉼표 구분), MCP_GATE_MODE=enforce|observe.
+- 파일 올리기·받기: 서명한 주소(게이트키 없이, 만료 시각까지)로 PUT·GET.
+- 보관: Upstash Redis(키 접두어 tl:), 기본 3시간 뒤 자동 삭제, doc_close로 즉시 삭제.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sys
+import time
+import traceback
+import urllib.request
+from pathlib import Path
+from urllib.parse import parse_qs, quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tl import checks, ooxml, pdfx, store  # noqa: E402
+from tl.markup import plain, tag_balance  # noqa: E402
+
+SERVER = {"name": "translate-layout-mcp", "version": "1.0.0"}
+SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
+GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
+TTL = store.TTL
+_HOST = {"v": os.environ.get("PUBLIC_HOST", "translate-layout-mcp.vercel.app")}
+PART = 4_000_000          # 한 번에 올리고 받는 크기(Vercel 요청·응답 4.5MB 상한 아래)
+MAX_FILE = 60_000_000
+MAX_PAGES_BUILD = 120     # 한 번에 만드는 쪽 수(시간 상한 300초)
+
+INSTRUCTIONS = (
+    "문서를 원래 배치(쪽·단·표·그림 위치·글자 크기·색)를 지킨 채 번역해 PDF·Word·PowerPoint·Excel로 돌려주는 서버입니다. "
+    "번역은 부르는 쪽(모델)이 하고, 서버는 글 덩어리를 꺼내 주고 번역문을 제자리에 넣습니다. "
+    "순서: doc_open → doc_segments → (번역) → doc_put → 남은 덩어리가 없을 때까지 반복 → doc_build. "
+    "PDF는 PDF·Word·PPT로, Word·PPT·Excel 원본은 같은 형식으로 만듭니다. "
+    "덩어리 글의 <b>·<i>·<sup>·<sub>·<c1> 같은 태그는 같은 뜻의 낱말에 그대로 둘러 두고, 숫자·기호·인용 번호·약어는 바꾸지 않습니다. "
+    "글자 정보가 없는 스캔 쪽은 아직 다루지 않습니다(doc_open 결과의 scanned_pages)."
+)
+
+KIND_NOTE = {"body": "본문", "heading": "제목", "table": "표 칸", "figure_text": "그림 위 글", "header_footer": "머리말·꼬리말", "notes": "슬라이드 노트"}
+
+TOOLS = [
+    {
+        "name": "doc_upload",
+        "description": (
+            "번역할 파일을 올릴 주소를 만든다(게이트키 없이 1시간 동안 쓰는 서명 주소). 파일은 셸에서 PUT으로 올린다: "
+            "curl -sS -T 파일 \"put_url\". 4MB가 넘으면 split -b 4000000 으로 나눠 조각마다 put_url에 &part=0,1,2… 를 붙여 차례로 올린다. "
+            "다 올린 뒤 doc_open(upload_id)를 부른다. 공개 주소가 있는 파일은 이 단계 없이 doc_open(source_url)로 바로 연다."),
+        "inputSchema": {"type": "object", "required": ["filename"], "properties": {
+            "filename": {"type": "string", "description": "파일 이름(확장자로 형식을 판단: pdf·docx·pptx·xlsx)"},
+            "size_bytes": {"type": "integer", "description": "파일 크기(알면 — 나눠 올릴 조각 수를 알려 줌)"}}},
+    },
+    {
+        "name": "doc_open",
+        "description": (
+            "문서를 열어 번역할 글 덩어리를 꺼내 둔다. 파일은 upload_id(doc_upload로 올린 것)·source_url(공개 주소)·content_base64(작은 파일, 약 3MB까지) 중 하나로 준다. "
+            "결과: doc_id, 형식, 쪽 수, 덩어리 수·글자 수(번역할 것만), 종류별 개수, 글자 정보가 없는 쪽(scanned_pages). 문서는 3시간 동안 보관되고(쓸 때마다 연장) 그 뒤 자동 삭제된다."),
+        "inputSchema": {"type": "object", "properties": {
+            "filename": {"type": "string"},
+            "upload_id": {"type": "string"},
+            "source_url": {"type": "string"},
+            "content_base64": {"type": "string"},
+            "target_lang": {"type": "string", "description": "번역할 언어(기본 ko). 한국어면 낱말이 줄 끝에서 쪼개지지 않게 넣는다"}}},
+    },
+    {
+        "name": "doc_segments",
+        "description": (
+            "번역할 글 덩어리를 문서 순서대로 받는다(기본: 아직 번역문이 없는 것만, 한 번에 약 12,000자). 각 덩어리: id, page, kind(본문·제목·표 칸·그림 위 글·머리말), text. "
+            "text의 태그(<b> 굵게, <i> 기울임, <sup> 위첨자, <sub> 아래첨자, <c1>… 다른 색)는 번역문에서도 같은 뜻의 낱말에 그대로 둘러 둔다. 줄바꿈(\\n)은 문단 나눔이라 그대로 둔다. "
+            "&lt; &gt; &amp;는 글자 < > &이다. 결과의 next_offset으로 이어 받는다."),
+        "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {
+            "doc_id": {"type": "string"},
+            "pages": {"type": "string", "description": "쪽 범위(예: 1-3, 5) — PDF만"},
+            "offset": {"type": "integer", "description": "이어 받을 위치(앞 결과의 next_offset)"},
+            "max_chars": {"type": "integer", "description": "한 번에 받을 글자 수(기본 12000, 최대 40000)"},
+            "pending_only": {"type": "boolean", "description": "아직 번역문이 없는 것만(기본 true)"},
+            "include_header_footer": {"type": "boolean", "description": "머리말·꼬리말(쪽마다 되풀이되는 글)도(기본 false — 학술지 이름·쪽 번호 등은 원문 유지가 보통)"}}},
+    },
+    {
+        "name": "doc_put",
+        "description": (
+            "번역문을 넣는다. items=[{id, text}] — id는 doc_segments의 id, text는 번역문(태그 그대로). 여러 번 나눠 불러도 되고, 같은 id를 다시 넣으면 고친 것으로 바뀐다. "
+            "원문을 그대로 두려면 원문 글을 그대로 넣는다. 결과: 저장 수, 모르는 id, 태그 짝이 안 맞는 덩어리, 원문과 숫자가 다른 덩어리, 남은 덩어리·글자 수."),
+        "inputSchema": {"type": "object", "required": ["doc_id", "items"], "properties": {
+            "doc_id": {"type": "string"},
+            "items": {"type": "array", "items": {"type": "object", "required": ["id", "text"], "properties": {
+                "id": {"type": "string"}, "text": {"type": "string"}}}}}},
+    },
+    {
+        "name": "doc_build",
+        "description": (
+            "번역문을 원문 자리에 넣어 파일을 만든다. PDF 원본: formats에 pdf(기본)·docx·pptx — Word·PPT는 쪽마다 글자를 지운 바탕 그림 위에 고칠 수 있는 글상자를 얹는다. "
+            "Word·PPT·Excel 원본: 같은 형식(표·그림·차트·서식 유지). 결과: 받기 주소(1시간, 게이트키 없이 — curl -sS -o 파일이름 \"url\"), "
+            "점검(번역문이 없는 덩어리, 숫자가 원문과 다른 덩어리, 태그 문제, 칸이 좁아 글자를 줄인 덩어리·넘친 덩어리)."),
+        "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {
+            "doc_id": {"type": "string"},
+            "formats": {"type": "array", "items": {"type": "string", "enum": ["pdf", "docx", "pptx", "xlsx"]}},
+            "pages": {"type": "string", "description": "만들 쪽 범위(PDF만, 예: 1-2). 쪽이 많으면 나눠 만든다(한 번에 120쪽까지)"},
+            "target_lang": {"type": "string"},
+            "filename": {"type": "string", "description": "만들 파일 이름(확장자 빼고). 기본: 원래 이름_언어"}}},
+    },
+    {
+        "name": "doc_close",
+        "description": "문서와 번역문·결과 파일을 보관소에서 바로 지운다(기본은 3시간 뒤 자동 삭제).",
+        "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {"doc_id": {"type": "string"}}},
+    },
+]
+
+
+# ---------------- 서명 주소 ----------------
+
+def _link_key() -> bytes:
+    sec = os.environ.get("TL_LINK_SECRET") or ("link|" + ",".join(sorted(GATE_KEYS)))
+    return hashlib.sha256(sec.encode()).digest()
+
+
+def sign(body: dict, ttl: int = 3600) -> str:
+    body = dict(body, x=int(time.time()) + ttl)
+    tok = base64.urlsafe_b64encode(json.dumps(body, separators=(",", ":")).encode()).decode().rstrip("=")
+    sig = hmac.new(_link_key(), tok.encode(), hashlib.sha256).hexdigest()[:32]
+    return f"https://{_HOST['v']}/api/mcp?f={tok}&s={sig}"
+
+
+def unsign(tok: str, sig: str):
+    good = hmac.new(_link_key(), tok.encode(), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(good, sig or ""):
+        return None, "서명이 맞지 않습니다"
+    body = json.loads(base64.urlsafe_b64decode(tok + "=" * (-len(tok) % 4)))
+    if int(body.get("x", 0)) < time.time():
+        return None, "주소가 만료됐습니다"
+    return body, None
+
+
+# ---------------- 문서 보관 ----------------
+
+def _meta(doc_id):
+    m = store.get_json(f"doc:{doc_id}:meta")
+    if not m:
+        raise ValueError("문서를 찾지 못했습니다 — 만료(3시간)됐거나 doc_id가 틀립니다. doc_open부터 다시 하세요")
+    return m
+
+
+def _touch(doc_id, m):
+    store.put_json(f"doc:{doc_id}:meta", m)
+    store.touch(f"tr:{doc_id}")
+    for k in ("src", "seg"):
+        for i in range(int(m.get(f"{k}_n", 1))):
+            store.touch(f"{k}:{doc_id}:{i}")
+        store.touch(f"{k}:{doc_id}:n")
+
+
+def _segs(doc_id):
+    raw = store.get_bytes(f"seg:{doc_id}")
+    if raw is None:
+        raise ValueError("문서의 덩어리 정보가 만료됐습니다 — doc_open부터 다시 하세요")
+    return json.loads(raw)
+
+
+def _pages_sel(spec: str | None, n: int) -> list[int] | None:
+    if not spec:
+        return None
+    out = set()
+    for part in str(spec).replace(" ", "").split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            a, b = int(a or 1), int(b or n)
+            out.update(range(max(1, a), min(n, b) + 1))
+        else:
+            out.add(int(part))
+    return sorted(p for p in out if 1 <= p <= n)
+
+
+def _month():
+    return time.strftime("%Y%m", time.gmtime(time.time() + 9 * 3600))
+
+
+def _fetch(url: str) -> tuple[bytes, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (translate-layout-mcp)"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = r.read(MAX_FILE + 1)
+        ctype = r.headers.get("content-type", "")
+    if len(data) > MAX_FILE:
+        raise ValueError("파일이 너무 큽니다(60MB 초과)")
+    return data, ctype
+
+
+def _kind(filename: str, data: bytes) -> str:
+    if data[:5] == b"%PDF-" or filename.lower().endswith(".pdf"):
+        return "pdf"
+    k = ooxml.kind_of(filename, data)
+    if not k:
+        raise ValueError("지원하지 않는 형식입니다 — PDF·DOCX·PPTX·XLSX만 됩니다(HWP·DOC 등은 다음 단계)")
+    return k
+
+
+# ---------------- 도구 ----------------
+
+def _text(obj) -> dict:
+    return {"type": "text", "text": obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)}
+
+
+def t_upload(a):
+    name = a.get("filename") or "document"
+    uid = "u" + secrets.token_hex(8)
+    store.put_json(f"up:{uid}:meta", {"name": name, "t": int(time.time())})
+    url = sign({"m": "put", "u": uid})
+    size = int(a.get("size_bytes") or 0)
+    parts = max(1, -(-size // PART)) if size else None
+    how = (f'curl -sS -T "{name}" "{url}"' if not parts or parts == 1 else
+           f'split -b {PART} -d "{name}" part_ && i=0; for f in part_*; do curl -sS -T "$f" "{url}&part=$i"; i=$((i+1)); done')
+    return {"upload_id": uid, "put_url": url, "parts": parts, "how": how,
+            "next": f"올린 뒤 doc_open(upload_id='{uid}', filename='{name}')"}
+
+
+def t_open(a):
+    name = a.get("filename") or ""
+    lang = (a.get("target_lang") or "ko").strip()
+    if a.get("upload_id"):
+        uid = a["upload_id"]
+        up = store.get_json(f"up:{uid}:meta")
+        if not up:
+            raise ValueError("올린 파일을 찾지 못했습니다(1시간 만료) — doc_upload부터 다시 하세요")
+        name = name or up.get("name", "")
+        chunks = []
+        for i in range(0, 64):
+            b = store.get_bytes(f"up:{uid}:p{i}")
+            if b is None:
+                break
+            chunks.append(b)
+        if not chunks:
+            raise ValueError("올린 내용이 없습니다 — put_url로 PUT 했는지 확인하세요")
+        data = b"".join(chunks)
+        for i in range(len(chunks)):
+            store.del_bytes(f"up:{uid}:p{i}")
+    elif a.get("source_url"):
+        data, ctype = _fetch(a["source_url"])
+        name = name or re.sub(r"[?#].*$", "", a["source_url"].rstrip("/").rsplit("/", 1)[-1]) or "document"
+        if "pdf" in ctype and not name.lower().endswith(".pdf"):
+            name += ".pdf"
+    elif a.get("content_base64"):
+        data = base64.b64decode(a["content_base64"])
+    else:
+        raise ValueError("upload_id·source_url·content_base64 중 하나가 필요합니다")
+    kind = _kind(name, data)
+    t0 = time.time()
+    if kind == "pdf":
+        ex = pdfx.extract(data)
+    else:
+        ex = ooxml.extract(data, kind)
+    segs = ex["segments"]
+    doc_id = "d" + secrets.token_hex(8)
+    src_n = store.put_bytes(f"src:{doc_id}", data)
+    seg_n = store.put_bytes(f"seg:{doc_id}", json.dumps(segs, ensure_ascii=False).encode())
+    todo = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
+    m = {"name": name, "kind": kind, "lang": lang, "pages": len(ex.get("pages") or []), "src_n": src_n, "seg_n": seg_n,
+         "t": int(time.time()), "bytes": len(data)}
+    store.put_json(f"doc:{doc_id}:meta", m)
+    store.incr(f"use:{_month()}:docs")
+    if m["pages"]:
+        store.incr(f"use:{_month()}:pages", m["pages"])
+    kinds = {}
+    for s in todo:
+        kinds[KIND_NOTE.get(s["kind"], s["kind"])] = kinds.get(KIND_NOTE.get(s["kind"], s["kind"]), 0) + 1
+    hf = [s for s in segs if s["kind"] == "header_footer" and s["translate"]]
+    return {"doc_id": doc_id, "format": kind, "filename": name, "pages": m["pages"] or None,
+            "segments_to_translate": len(todo), "chars_to_translate": sum(s["chars"] for s in todo),
+            "by_kind": kinds, "header_footer_segments": len(hf),
+            "not_text": len([s for s in segs if not s["translate"]]),
+            "scanned_pages": ex.get("scanned_pages") or [],
+            "seconds": round(time.time() - t0, 1),
+            "next": "doc_segments(doc_id)로 덩어리를 받아 번역한 뒤 doc_put으로 넣으세요",
+            "note": ("글자 정보가 없는 쪽(스캔)은 아직 번역하지 못합니다 — 그 쪽은 원본 그대로 남습니다" if ex.get("scanned_pages") else None)}
+
+
+def t_segments(a):
+    doc_id = a["doc_id"]
+    m = _meta(doc_id)
+    segs = _segs(doc_id)
+    tr = store.hgetall(f"tr:{doc_id}")
+    sel = set(_pages_sel(a.get("pages"), m["pages"] or 0) or []) if a.get("pages") and m["kind"] == "pdf" else None
+    pend = a.get("pending_only", True) is not False
+    hf = bool(a.get("include_header_footer"))
+    pool = [s for s in segs if s["translate"] and (hf or s["kind"] != "header_footer")
+            and (sel is None or s.get("page") in sel) and (not pend or s["id"] not in tr)]
+    off = int(a.get("offset") or 0)
+    cap = min(int(a.get("max_chars") or 12000), 40000)
+    out, used, i = [], 0, off
+    while i < len(pool) and (not out or used + pool[i]["chars"] <= cap):
+        s = pool[i]
+        row = {"id": s["id"], "kind": KIND_NOTE.get(s["kind"], s["kind"]), "text": s["text"]}
+        if s.get("page"):
+            row["page"] = s["page"]
+        out.append(row)
+        used += s["chars"]
+        i += 1
+    _touch(doc_id, m)
+    return {"doc_id": doc_id, "segments": out, "chars": used, "next_offset": i if i < len(pool) else None,
+            "remaining_after_this": len(pool) - i,
+            "note": ("pending_only 목록이라, 이번 덩어리를 doc_put으로 넣은 뒤 다음 호출은 offset 없이(0부터) 부르면 됩니다" if pend else None)}
+
+
+def t_put(a):
+    doc_id = a["doc_id"]
+    m = _meta(doc_id)
+    segs = _segs(doc_id)
+    by = {s["id"]: s for s in segs}
+    items = a.get("items") or []
+    if isinstance(items, str):
+        items = json.loads(items)
+    if isinstance(items, dict):
+        items = [{"id": k, "text": v} for k, v in items.items()]
+    good, unknown, tagp, nump = {}, [], [], []
+    for it in items:
+        sid, txt = str(it.get("id", "")), it.get("text")
+        if sid not in by or txt is None:
+            unknown.append(sid)
+            continue
+        txt = str(txt)
+        good[sid] = txt
+        tb = tag_balance(txt)
+        if tb:
+            tagp.append({"id": sid, "problem": tb[:3]})
+        nd = checks.number_diff(by[sid]["text"], txt)
+        if nd:
+            nump.append(dict(id=sid, **nd))
+    if good:
+        store.hset(f"tr:{doc_id}", good)
+        store.incr(f"use:{_month()}:chars", sum(len(plain(by[k]["text"])) for k in good))
+    tr = store.hgetall(f"tr:{doc_id}")
+    left = [s for s in segs if s["translate"] and s["kind"] != "header_footer" and s["id"] not in tr]
+    _touch(doc_id, m)
+    return {"saved": len(good), "unknown_ids": unknown[:20], "tag_problems": tagp[:20], "number_mismatch": nump[:20],
+            "remaining_segments": len(left), "remaining_chars": sum(s["chars"] for s in left),
+            "next": "doc_build(doc_id)" if not left else "doc_segments(doc_id)로 남은 덩어리를 받으세요"}
+
+
+def t_build(a):
+    doc_id = a["doc_id"]
+    m = _meta(doc_id)
+    segs = _segs(doc_id)
+    tr = store.hgetall(f"tr:{doc_id}")
+    data = store.get_bytes(f"src:{doc_id}")
+    if data is None:
+        raise ValueError("원본이 만료됐습니다 — doc_open부터 다시 하세요")
+    lang = (a.get("target_lang") or m.get("lang") or "ko").strip()
+    kind = m["kind"]
+    fmts = a.get("formats") or ([kind] if kind != "pdf" else ["pdf"])
+    if isinstance(fmts, str):
+        fmts = [x.strip() for x in fmts.split(",") if x.strip()]
+    stem = a.get("filename") or (re.sub(r"\.[A-Za-z0-9]+$", "", m["name"] or "document") + "_" + lang)
+    report = {}
+    sel = _pages_sel(a.get("pages"), m["pages"] or 0) if kind == "pdf" else None
+    if kind == "pdf":
+        import pymupdf
+        if sel is None and m["pages"] > MAX_PAGES_BUILD:
+            sel = list(range(1, MAX_PAGES_BUILD + 1))
+            report["pages_note"] = f"한 번에 {MAX_PAGES_BUILD}쪽까지 만듭니다 — pages로 나머지를 나눠 만드세요"
+        if sel:
+            d = pymupdf.open(stream=data, filetype="pdf")
+            d.select([p - 1 for p in sel])
+            data = d.tobytes(garbage=3, deflate=True)
+            remap = {p: i + 1 for i, p in enumerate(sel)}
+            segs = [dict(s, id=s["id"], page=remap[s["page"]]) for s in segs if s.get("page") in remap]
+    files, t0 = [], time.time()
+    for f in fmts:
+        if kind == "pdf" and f == "pdf":
+            out, rep = pdfx.build(data, segs, tr, lang)
+            report["pdf"] = {"shrunk": len(rep["shrunk"]), "shrunk_ids": [x["id"] for x in rep["shrunk"] if x["scale"] < 0.8][:30],
+                             "overflow_ids": rep["overflow"][:30]}
+        elif kind == "pdf" and f in ("docx", "pptx"):
+            from tl import officex
+            out = (officex.to_docx if f == "docx" else officex.to_pptx)(data, segs, tr, lang)
+        elif kind != "pdf" and f == kind:
+            out, rep = ooxml.build(data, kind, tr, lang)
+        else:
+            raise ValueError(f"{kind} 원본에서는 {f}를 만들 수 없습니다")
+        key = f"out:{doc_id}:{f}"
+        n = store.put_bytes(key, out)
+        fname = f"{stem}.{f}"
+        urls = [sign({"m": "get", "k": key, "n": fname, "p": i}) for i in range(-(-len(out) // PART))]
+        files.append({"format": f, "filename": fname, "bytes": len(out), "url": urls[0] if len(urls) == 1 else None,
+                      "part_urls": urls if len(urls) > 1 else None,
+                      "how": (f'curl -sS -o "{fname}" "{urls[0]}"' if len(urls) == 1 else
+                              " && ".join(f'curl -sS "{u}" >> "{fname}"' for u in urls))})
+        store.touch(f"{key}:n")
+    # 점검
+    want = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
+    missing = [s["id"] for s in want if s["id"] not in tr]
+    nums, tags = [], []
+    for s in segs:
+        if s["id"] in tr:
+            nd = checks.number_diff(s["text"], tr[s["id"]])
+            if nd:
+                nums.append(dict(id=s["id"], **nd))
+            tb = tag_balance(tr[s["id"]])
+            if tb:
+                tags.append({"id": s["id"], "problem": tb[:3]})
+    report.update({"missing_translation": len(missing), "missing_ids": missing[:30], "number_mismatch": nums[:30],
+                   "tag_problems": tags[:20], "seconds": round(time.time() - t0, 1)})
+    if kind == "pdf":
+        report["not_translated_kinds"] = "머리말·꼬리말은 doc_segments(include_header_footer=true)로 받아 넣은 것만 바뀝니다"
+    _touch(doc_id, m)
+    store.incr(f"use:{_month()}:builds")
+    return {"files": files, "check": report, "link_expires_min": 60}
+
+
+def t_close(a):
+    doc_id = a["doc_id"]
+    m = store.get_json(f"doc:{doc_id}:meta") or {}
+    for k in ("src", "seg"):
+        store.del_bytes(f"{k}:{doc_id}")
+    for f in ("pdf", "docx", "pptx", "xlsx"):
+        store.del_bytes(f"out:{doc_id}:{f}")
+    store.delete(f"doc:{doc_id}:meta", f"tr:{doc_id}")
+    return {"deleted": bool(m)}
+
+
+HANDLERS = {"doc_upload": t_upload, "doc_open": t_open, "doc_segments": t_segments, "doc_put": t_put,
+            "doc_build": t_build, "doc_close": t_close}
+
+
+def call_tool(name: str, a: dict) -> dict:
+    h = HANDLERS.get(name)
+    if not h:
+        return {"content": [_text(f"알 수 없는 도구: {name}")], "isError": True}
+    res = h(a)
+    res = {k: v for k, v in res.items() if v is not None}
+    return {"content": [_text(res)]}
+
+
+def handle_rpc(msg: dict):
+    mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if method == "initialize":
+        req = params.get("protocolVersion")
+        ver = req if req in SUPPORTED else SUPPORTED[0]
+        return {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": ver, "capabilities": {"tools": {"listChanged": False}},
+                                                         "serverInfo": SERVER, "instructions": INSTRUCTIONS}}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        try:
+            return {"jsonrpc": "2.0", "id": mid, "result": call_tool(name, args)}
+        except ValueError as e:
+            return {"jsonrpc": "2.0", "id": mid, "result": {"content": [_text(str(e))], "isError": True}}
+        except Exception as e:  # noqa: BLE001
+            print("[error]", traceback.format_exc(), flush=True)
+            return {"jsonrpc": "2.0", "id": mid, "result": {"content": [_text(f"처리 오류: {type(e).__name__}: {e}")], "isError": True}}
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def _label(k):
+    if not k:
+        return "none"
+    parts = k.split("_")
+    return parts[1] if len(parts) >= 3 else "unknown"
+
+
+async def _read(receive, limit=PART + 600_000) -> bytes:
+    body = b""
+    while True:
+        m = await receive()
+        body += m.get("body", b"")
+        if len(body) > limit:
+            raise ValueError("too large")
+        if not m.get("more_body"):
+            return body
+
+
+async def _send(send, status, payload=None, headers=None):
+    body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode()
+    h = [(b"content-type", b"application/json; charset=utf-8"), (b"access-control-allow-origin", b"*")] + (headers or [])
+    await send({"type": "http.response.start", "status": status, "headers": h})
+    await send({"type": "http.response.body", "body": body})
+
+
+CTYPE = {"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+         "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+
+
+async def _signed(scope, receive, send, method, q):
+    body, err = unsign((q.get("f") or [""])[0], (q.get("s") or [""])[0])
+    if err:
+        await _send(send, 403, {"error": err})
+        return
+    if body.get("m") == "put" and method in ("PUT", "POST"):
+        part = int((q.get("part") or ["0"])[0])
+        if not 0 <= part < 64:
+            await _send(send, 400, {"error": "part는 0~63"})
+            return
+        try:
+            raw = await _read(receive)
+        except ValueError:
+            await _send(send, 413, {"error": f"한 번에 {PART:,}바이트까지 — split -b {PART}로 나눠 &part=N으로 올리세요"})
+            return
+        store.put_bytes(f"up:{body['u']}:p{part}", raw)
+        await _send(send, 200, {"ok": True, "part": part, "bytes": len(raw)})
+        return
+    if body.get("m") == "get" and method == "GET":
+        data = store.get_bytes(body["k"])
+        if data is None:
+            await _send(send, 404, {"error": "파일이 만료됐습니다 — doc_build를 다시 부르세요"})
+            return
+        p = int(body.get("p") or 0)
+        chunk = data[p * PART:(p + 1) * PART]
+        ext = body["n"].rsplit(".", 1)[-1]
+        disp = f"attachment; filename=\"file.{ext}\"; filename*=UTF-8''{quote(body['n'])}"
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", CTYPE.get(ext, "application/octet-stream").encode()),
+            (b"content-disposition", disp.encode()), (b"cache-control", b"private, no-store")]})
+        await send({"type": "http.response.body", "body": chunk})
+        return
+    await _send(send, 405, {"error": "이 주소에 맞지 않는 요청입니다"})
+
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        while True:
+            m = await receive()
+            if m["type"] == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            elif m["type"] == "lifespan.shutdown":
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+    if scope["type"] != "http":
+        return
+    method = scope.get("method", "GET")
+    headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+    if headers.get("host") and not headers["host"].startswith(("localhost", "127.")):
+        _HOST["v"] = headers["host"]
+    q = parse_qs(scope.get("query_string", b"").decode())
+    if "f" in q and "s" in q:
+        await _signed(scope, receive, send, method, q)
+        return
+    if method == "OPTIONS":
+        await _send(send, 204, None, [(b"access-control-allow-methods", b"POST, GET, PUT, OPTIONS"),
+                                      (b"access-control-allow-headers", b"content-type, accept, mcp-protocol-version, mcp-session-id")])
+        return
+    gk = (q.get("k") or [None])[0]
+    allowed = not GATE_KEYS or (gk in GATE_KEYS)
+    print(f"[gate] mode={GATE_MODE} caller={_label(gk)} allowed={allowed}", flush=True)
+    if not allowed and GATE_MODE == "enforce":
+        await _send(send, 401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "unauthorized"}})
+        return
+    if method == "GET":
+        await _send(send, 405, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Method not allowed — POST로 JSON-RPC를 보내세요"}},
+                    [(b"allow", b"POST, OPTIONS")])
+        return
+    pv = headers.get("mcp-protocol-version")
+    if pv and pv not in SUPPORTED:
+        await _send(send, 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": f"Bad Request: Unsupported protocol version (supported versions: {', '.join(SUPPORTED)})"}})
+        return
+    try:
+        raw = await _read(receive, limit=6_000_000)
+    except ValueError:
+        await _send(send, 413, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "요청이 너무 큽니다 — 파일은 doc_upload로 올리세요"}})
+        return
+    try:
+        msg = json.loads(raw or b"null")
+    except json.JSONDecodeError:
+        await _send(send, 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+        return
+    msgs = msg if isinstance(msg, list) else [msg]
+    if not msgs or not all(isinstance(m, dict) for m in msgs):
+        await _send(send, 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+        return
+    out = [handle_rpc(m) for m in msgs if "id" in m and m.get("method")]
+    if not out:
+        await _send(send, 202, None)
+        return
+    await _send(send, 200, out if isinstance(msg, list) else out[0])

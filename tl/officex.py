@@ -1,0 +1,239 @@
+"""PDF 번역 결과를 편집 가능한 Word·PowerPoint로 — 쪽마다 글자를 지운 바탕 그림 위에 글상자를 얹는다."""
+from __future__ import annotations
+
+import html as htmllib
+import io
+import re
+from xml.sax.saxutils import escape as xesc
+
+import pymupdf
+
+from . import pdfx
+
+EMU = 12700  # 1pt
+FONT = "맑은 고딕"
+TAG = re.compile(r"(</?(?:b|i|sup|sub|c\d{1,2})>)")
+
+
+def runs(text: str, colors: dict, base_color: str):
+    """표시 태그가 든 글 → 문단마다 [(글, 굵게, 기울임, 위첨자, 아래첨자, 색)]."""
+    paras = []
+    for para in (text or "").split("\n"):
+        st = {"b": 0, "i": 0, "sup": 0, "sub": 0}
+        col = []
+        rs = []
+        for x in TAG.split(para):
+            if not x:
+                continue
+            m = re.fullmatch(r"<(/?)(b|i|sup|sub|c\d{1,2})>", x)
+            if m:
+                close, name = m.group(1) == "/", m.group(2)
+                if name.startswith("c"):
+                    if close:
+                        col and col.pop()
+                    else:
+                        col.append(colors.get(name, base_color))
+                else:
+                    st[name] = max(0, st[name] + (-1 if close else 1))
+                continue
+            rs.append((htmllib.unescape(x), bool(st["b"]), bool(st["i"]), bool(st["sup"]), bool(st["sub"]),
+                       (col[-1] if col else base_color).lstrip("#")))
+        paras.append(rs)
+    return paras
+
+
+def _layout(data: bytes, segs, tr, target_lang, dpi):
+    doc = pdfx.open_doc(data)
+    pl = pdfx.plan(doc, segs, tr, target_lang, all_text=True)
+    pdfx.measure(doc, pl)
+    bgs = pdfx.page_backgrounds(data, dpi=dpi)
+    pages = []
+    for pno, page in enumerate(doc):
+        m = page.rotation_matrix
+        rows = []
+        for r in pl.get(pno, []):
+            s = r["seg"]
+            rect = pymupdf.Rect(r["room"]) * m
+            rect.normalize()
+            if r.get("spare", 0) >= 0:  # 실제로 쓴 높이만큼만(아래 덩어리와 겹치지 않게)
+                pass
+            rot = (s.get("rot", 0) - page.rotation) % 360
+            text = tr.get(s["id"]) if r["changed"] else s["text"]
+            rows.append({"id": s["id"], "rect": rect, "rot": rot, "size": round(max(4, s["size"] * r.get("scale", 1)) * 2) / 2,
+                         "align": s["align"], "bold": s["bold"], "italic": s["italic"], "lh": s.get("lh"),
+                         "paras": runs(text, s.get("colors", {}), s["color"]), "color": s["color"].lstrip("#"),
+                         "overflow": r.get("spare", 0) < 0})
+        pages.append({"w": page.rect.width, "h": page.rect.height, "bg": bgs[pno], "rows": rows})
+    return pages
+
+
+# ---------------- PowerPoint ----------------
+
+def to_pptx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150) -> bytes:
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
+    from pptx.oxml.ns import qn
+    from pptx.util import Emu, Pt
+
+    pages = _layout(data, segs, tr, target_lang, dpi)
+    prs = Presentation()
+    prs.slide_width = Emu(int(pages[0]["w"] * EMU))
+    prs.slide_height = Emu(int(pages[0]["h"] * EMU))
+    blank = prs.slide_layouts[6]
+    al = {"left": PP_ALIGN.LEFT, "center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT}
+    for pg in pages:
+        sl = prs.slides.add_slide(blank)
+        # 슬라이드 크기는 하나뿐이라, 크기·방향이 다른 쪽은 비율을 지켜 가운데에 맞춘다
+        k = min(prs.slide_width / (pg["w"] * EMU), prs.slide_height / (pg["h"] * EMU))
+        ox = (prs.slide_width - pg["w"] * EMU * k) / 2
+        oy = (prs.slide_height - pg["h"] * EMU * k) / 2
+        sl.shapes.add_picture(io.BytesIO(pg["bg"]), Emu(int(ox)), Emu(int(oy)),
+                              Emu(int(pg["w"] * EMU * k)), Emu(int(pg["h"] * EMU * k)))
+        for r in pg["rows"]:
+            rc = r["rect"]
+            w, h = rc.width, rc.height
+            if r["rot"] in (90, 270):
+                w, h = h, w
+            cx, cy = (rc.x0 + rc.x1) / 2, (rc.y0 + rc.y1) / 2
+            tb = sl.shapes.add_textbox(Emu(int(ox + (cx - w / 2) * EMU * k)), Emu(int(oy + (cy - h / 2) * EMU * k)),
+                                       Emu(int(w * EMU * k)), Emu(int(h * EMU * k)))
+            tb.name = r["id"]
+            if r["rot"]:
+                tb.rotation = (360 - r["rot"]) % 360
+            tf = tb.text_frame
+            tf.word_wrap = True
+            tf.auto_size = MSO_AUTO_SIZE.NONE
+            tf.vertical_anchor = MSO_ANCHOR.TOP
+            tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+            for pi, para in enumerate(r["paras"]):
+                p = tf.paragraphs[0] if pi == 0 else tf.add_paragraph()
+                p.alignment = al.get(r["align"], PP_ALIGN.LEFT)
+                if r["lh"]:
+                    p.line_spacing = min(max(r["lh"], 1.0), 1.9) * 0.83  # PPT 줄 간격 1.0 ≈ 글자 크기의 1.2배
+                for (t, b, i, sup, sub, col) in para:
+                    run = p.add_run()
+                    run.text = t
+                    f = run.font
+                    f.size = Pt(round(r["size"] * k * 2) / 2)
+                    f.name = FONT
+                    f.bold = b or r["bold"]
+                    f.italic = i or r["italic"]
+                    f.color.rgb = RGBColor.from_string(col.upper())
+                    rpr = run._r.get_or_add_rPr()
+                    ea = rpr.find(qn("a:ea"))
+                    if ea is None:
+                        ea = rpr.makeelement(qn("a:ea"), {})
+                        rpr.append(ea)
+                    ea.set("typeface", FONT)
+                    if sup or sub:
+                        rpr.set("baseline", "30000" if sup else "-25000")
+    out = io.BytesIO()
+    prs.save(out)
+    return out.getvalue()
+
+
+# ---------------- Word ----------------
+
+def _wrun(t, b, i, sup, sub, col, size):
+    rpr = [f'<w:rFonts w:ascii="{FONT}" w:hAnsi="{FONT}" w:eastAsia="{FONT}" w:cs="{FONT}"/>']
+    if b:
+        rpr.append("<w:b/>")
+    if i:
+        rpr.append("<w:i/>")
+    rpr.append(f'<w:color w:val="{col}"/>')
+    rpr.append(f'<w:sz w:val="{int(round(size * 2))}"/><w:szCs w:val="{int(round(size * 2))}"/>')
+    if sup or sub:
+        rpr.append(f'<w:vertAlign w:val="{"superscript" if sup else "subscript"}"/>')
+    return f'<w:r><w:rPr>{"".join(rpr)}</w:rPr><w:t xml:space="preserve">{xesc(t)}</w:t></w:r>'
+
+
+def _anchor(rid_or_none, idx, x, y, w, h, inner, behind, rot=0, name="s"):
+    rot_attr = f' rot="{int(((360 - rot) % 360) * 60000)}"' if rot else ""
+    common = (f'<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{idx + 2}" '
+              f'behindDoc="{1 if behind else 0}" locked="0" layoutInCell="1" allowOverlap="1">'
+              f'<wp:simplePos x="0" y="0"/>'
+              f'<wp:positionH relativeFrom="page"><wp:posOffset>{int(x)}</wp:posOffset></wp:positionH>'
+              f'<wp:positionV relativeFrom="page"><wp:posOffset>{int(y)}</wp:posOffset></wp:positionV>'
+              f'<wp:extent cx="{int(w)}" cy="{int(h)}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
+              f'<wp:docPr id="{idx + 1}" name="{name}"/><wp:cNvGraphicFramePr/>')
+    if rid_or_none:
+        g = (f'<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+             f'<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+             f'<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+             f'<pic:nvPicPr><pic:cNvPr id="{idx + 1}" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr>'
+             f'<pic:blipFill><a:blip r:embed="{rid_or_none}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+             f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{int(w)}" cy="{int(h)}"/></a:xfrm>'
+             f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>')
+        return f'<w:r><w:drawing>{common}{g}</wp:anchor></w:drawing></w:r>'
+    g = (f'<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+         f'<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">'
+         f'<wps:wsp><wps:cNvSpPr txBox="1"/>'
+         f'<wps:spPr><a:xfrm{rot_attr}><a:off x="0" y="0"/><a:ext cx="{int(w)}" cy="{int(h)}"/></a:xfrm>'
+         f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr>'
+         f'<wps:txbx><w:txbxContent>{inner}</w:txbxContent></wps:txbx>'
+         f'<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t" anchorCtr="0">'
+         f'<a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic>')
+    return (f'<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>{common}{g}</wp:anchor></w:drawing>'
+            f'</mc:Choice></mc:AlternateContent></w:r>')
+
+
+def to_docx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150) -> bytes:
+    import docx
+    from docx.oxml import parse_xml
+    from docx.shared import Pt
+
+    pages = _layout(data, segs, tr, target_lang, dpi)
+    d = docx.Document()
+    st = d.styles["Normal"]
+    st.font.name = FONT
+    st.font.size = Pt(9)
+    st.element.rPr.rFonts.set("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}eastAsia", FONT)
+    pf = st.paragraph_format
+    pf.space_before = pf.space_after = Pt(0)
+    body = d.element.body
+    sect_proto = body[-1]
+    for el in list(body):
+        if el is not sect_proto:
+            body.remove(el)
+    ns = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+          'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+          'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
+          'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"')
+    al = {"left": "left", "center": "center", "right": "right"}
+    idx = 0
+    for pi, pg in enumerate(pages):
+        rid, _ = d.part.get_or_add_image(io.BytesIO(pg["bg"]))
+        parts = [_anchor(rid, idx, 0, 0, pg["w"] * EMU, pg["h"] * EMU, "", True, name=f"page{pi + 1}")]
+        idx += 1
+        for r in pg["rows"]:
+            rc = r["rect"]
+            w, h = rc.width, rc.height
+            if r["rot"] in (90, 270):
+                w, h = h, w
+            cx, cy = (rc.x0 + rc.x1) / 2, (rc.y0 + rc.y1) / 2
+            lh = int(round(min(max(r["lh"] or 1.2, 1.0), 1.9) * r["size"] * 20))
+            ps = []
+            for para in r["paras"]:
+                rr = "".join(_wrun(t, b or r["bold"], i or r["italic"], sup, sub, col, r["size"])
+                             for (t, b, i, sup, sub, col) in para) or ""
+                ps.append(f'<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{lh}" w:lineRule="exact"/>'
+                          f'<w:jc w:val="{al.get(r["align"], "left")}"/></w:pPr>{rr}</w:p>')
+            parts.append(_anchor(None, idx, (cx - w / 2) * EMU, (cy - h / 2) * EMU, w * EMU, h * EMU,
+                                 "".join(ps), False, r["rot"], name=r["id"]))
+            idx += 1
+        last = pi == len(pages) - 1
+        sect = (f'<w:sectPr><w:pgSz w:w="{int(pg["w"] * 20)}" w:h="{int(pg["h"] * 20)}"'
+                f'{" w:orient=\"landscape\"" if pg["w"] > pg["h"] else ""}/>'
+                f'<w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/>'
+                f'</w:sectPr>')
+        ppr = "" if last else f"<w:pPr>{sect}</w:pPr>"
+        p = parse_xml(f'<w:p {ns}>{ppr}{"".join(parts)}</w:p>')
+        body.insert(len(body) - 1, p)
+        if last:
+            new = parse_xml(f'<w:sectPr {ns}>' + sect[len("<w:sectPr>"):])
+            body.replace(sect_proto, new)
+    out = io.BytesIO()
+    d.save(out)
+    return out.getvalue()

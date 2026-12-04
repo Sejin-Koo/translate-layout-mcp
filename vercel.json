@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/mcp.py": {
+      "maxDuration": 300,
+      "memory": 2048,
+      "includeFiles": "{fonts/**,tl/**}",
+      "excludeFiles": "{tests/**,**/__pycache__/**}"
+    }
+  }
+}
