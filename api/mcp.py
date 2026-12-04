@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.4.1"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.5.0"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -42,6 +42,10 @@ _HOST = {"v": os.environ.get("PUBLIC_HOST", "translate-layout-mcp.vercel.app")}
 PART = 4_000_000          # 한 번에 올리고 받는 크기(Vercel 요청·응답 4.5MB 상한 아래)
 MAX_FILE = 60_000_000
 MAX_PAGES_BUILD = 120     # 한 번에 만드는 쪽 수(시간 상한 300초)
+KEEP_MAX_H = int(os.environ.get("TL_KEEP_MAX_H", "24"))  # 결과 파일만 남겨 둘 수 있는 최대 시간(클라우드 번역 — 2026-12-04 사용자 결정 24시간)
+# 보관소(Upstash 무료 250MB, 중계 서버 등과 함께 씀)가 이만큼 차면 새 문서를 열지 않는다 — 가득 차면 다른 서버의 쓰기까지 막힌다
+STORE_LIMIT = int(os.environ.get("TL_STORE_LIMIT_MB", "170")) * 1_000_000
+KEEP_SOFT = int(os.environ.get("TL_KEEP_SOFT_MB", "120")) * 1_000_000  # 이보다 차 있으면 결과 보관을 기본 시간으로 줄인다
 
 INSTRUCTIONS = (
     "문서를 원래 배치(쪽·단·표·그림 위치·글자 크기·색)를 지킨 채 번역해 PDF·Word·PowerPoint·Excel로 돌려주는 서버입니다. "
@@ -72,7 +76,8 @@ TOOLS = [
         "name": "doc_open",
         "description": (
             "문서를 열어 번역할 글 덩어리를 꺼내 둔다. 파일은 upload_id(doc_upload로 올린 것)·source_url(공개 주소)·content_base64(작은 파일, 약 3MB까지) 중 하나로 준다. "
-            "결과: doc_id, 형식, 쪽 수, 덩어리 수·글자 수(번역할 것만), 종류별 개수, 글자 정보가 없는 쪽(scanned_pages). 문서는 3시간 동안 보관되고(쓸 때마다 연장) 그 뒤 자동 삭제된다."),
+            "결과: doc_id, 형식, 쪽 수, 덩어리 수·글자 수(번역할 것만), 종류별 개수, 글자 정보가 없는 쪽(scanned_pages). 문서는 3시간 동안 보관되고(쓸 때마다 연장) 그 뒤 자동 삭제된다. "
+            "같은 upload_id로 다시 부르면 그 파일로 앞서 연 문서(넣어 둔 번역문 포함)를 그대로 돌려준다(reopened) — 끊긴 번역을 이어 할 때."),
         "inputSchema": {"type": "object", "properties": {
             "filename": {"type": "string"},
             "upload_id": {"type": "string"},
@@ -119,8 +124,16 @@ TOOLS = [
             "doc_id": {"type": "string"},
             "formats": {"type": "array", "items": {"type": "string", "enum": ["pdf", "docx", "pptx", "xlsx", "hwpx", "eml", "html"]}},
             "pages": {"type": "string", "description": "만들 쪽 범위(PDF만, 예: 1-2). 쪽이 많으면 나눠 만든다(한 번에 120쪽까지)"},
+            "stage": {"type": "boolean", "description": "긴 PDF를 한 파일로 만들 때: pages 범위만 만들어 보관소에 쌓아 둔다(받기 주소 없음). 50쪽씩 차례로 부른 뒤 merge=true로 한 파일로 합친다"},
+            "merge": {"type": "boolean", "description": "stage로 쌓아 둔 쪽 묶음을 쪽 순서대로 한 파일로 합쳐 만든다(formats는 stage 때와 같게)"},
+            "keep_hours": {"type": "integer", "description": "결과 파일만 이 시간(1~24) 동안 남기고 원본·덩어리·번역문은 바로 지운다 — 클라우드 번역처럼 나중에 doc_files로 받을 때. 이 뒤로는 고쳐 넣거나 다시 만들 수 없다"},
             "target_lang": {"type": "string"},
             "filename": {"type": "string", "description": "만들 파일 이름(확장자 빼고). 기본: 원래 이름_언어"}}},
+    },
+    {
+        "name": "doc_files",
+        "description": "doc_build로 만든 결과 파일의 받기 주소를 새로 받는다(1시간 유효). keep_hours로 남겨 둔 문서는 그 시간 동안 언제든 받을 수 있다.",
+        "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {"doc_id": {"type": "string"}}},
     },
     {
         "name": "doc_close",
@@ -156,16 +169,20 @@ def unsign(tok: str, sig: str):
 
 # ---------------- 문서 보관 ----------------
 
-def _meta(doc_id):
+def _meta(doc_id, work=True):
     m = store.get_json(f"doc:{doc_id}:meta")
     if not m:
         raise ValueError("문서를 찾지 못했습니다 — 만료(3시간)됐거나 doc_id가 틀립니다. doc_open부터 다시 하세요")
+    if work and m.get("final"):
+        raise ValueError("결과 파일만 남긴 문서입니다(keep_hours) — 고치려면 원본으로 doc_open부터 다시 하세요. 파일은 doc_files로 받습니다")
     return m
 
 
 def _touch(doc_id, m):
     store.put_json(f"doc:{doc_id}:meta", m)
     store.touch(f"tr:{doc_id}")
+    if m.get("uid"):
+        store.touch(f"up:{m['uid']}:doc")
     for k in ("src", "seg"):
         for i in range(int(m.get(f"{k}_n", 1))):
             store.touch(f"{k}:{doc_id}:{i}")
@@ -266,8 +283,18 @@ def t_upload(a):
 def t_open(a):
     name = a.get("filename") or ""
     lang = (a.get("target_lang") or "ko").strip()
+    uid = None
     if a.get("upload_id"):
         uid = a["upload_id"]
+        prev = store.get_json(f"up:{uid}:doc")
+        if prev and prev.get("doc_id"):  # 같은 파일로 앞서 연 문서가 남아 있으면 그대로 이어 쓴다(1.5.0)
+            pm = store.get_json(f"doc:{prev['doc_id']}:meta")
+            if pm and not pm.get("final"):
+                return _status(prev["doc_id"], pm)
+    used = store.db_bytes()
+    if used > STORE_LIMIT:
+        raise ValueError(f"번역 보관소가 거의 찼습니다({used // 1_000_000}MB) — 다른 번역이 끝나 지워질 때까지 잠시 뒤 다시 하세요")
+    if a.get("upload_id"):
         up = store.get_json(f"up:{uid}:meta")
         if not up:
             raise ValueError("올린 파일을 찾지 못했습니다(1시간 만료) — doc_upload부터 다시 하세요")
@@ -279,7 +306,10 @@ def t_open(a):
                 break
             chunks.append(b)
         if not chunks:
-            raise ValueError("올린 내용이 없습니다 — put_url로 PUT 했는지 확인하세요")
+            prev = store.get_json(f"up:{uid}:doc")
+            if prev and prev.get("doc_id") and store.get_json(f"doc:{prev['doc_id']}:meta"):
+                raise ValueError(f"이 파일로 연 문서({prev['doc_id']})는 결과 파일만 남아 있습니다 — 다시 번역하려면 원본을 새로 올리세요")
+            raise ValueError("올린 내용이 없습니다 — put_url로 PUT 했는지 확인하세요(같은 파일로 연 문서가 만료됐으면 원본을 다시 올리세요)")
         data = b"".join(chunks)
         for i in range(len(chunks)):
             store.del_bytes(f"up:{uid}:p{i}")
@@ -314,6 +344,9 @@ def t_open(a):
     todo = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
     m = {"name": name, "kind": kind, "lang": lang, "pages": len(ex.get("pages") or []), "src_n": src_n, "seg_n": seg_n,
          "t": int(time.time()), "bytes": len(data), "from_image": from_image}
+    if uid:
+        m["uid"] = uid
+        store.put_json(f"up:{uid}:doc", {"doc_id": doc_id})
     store.put_json(f"doc:{doc_id}:meta", m)
     store.incr(f"use:{_month()}:docs")
     if m["pages"]:
@@ -358,6 +391,21 @@ def _open_note(ex, from_image):
     if ex.get("ocr_not_done_pages"):
         notes.append(f"한 번에 60쪽(그림)까지 인식합니다 — 인식하지 못한 쪽: {ex['ocr_not_done_pages'][:20]}")
     return " / ".join(notes) or None
+
+
+def _status(doc_id, m):
+    """다시 연 문서의 진행 상황(같은 upload_id로 doc_open을 다시 부른 때)."""
+    segs = _segs(doc_id)
+    tr = store.hgetall(f"tr:{doc_id}")
+    todo = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
+    left = [s for s in todo if s["id"] not in tr]
+    _touch(doc_id, m)
+    return {"doc_id": doc_id, "reopened": True, "format": m["kind"], "filename": m["name"], "pages": m["pages"] or None,
+            "segments_to_translate": len(todo), "chars_to_translate": sum(s["chars"] for s in todo),
+            "translated_segments": len(todo) - len(left), "remaining_segments": len(left),
+            "remaining_chars": sum(s["chars"] for s in left), "staged_pages": m.get("stg") or None,
+            "next": ("doc_segments(doc_id)로 남은 덩어리를 받으세요" if left else "doc_build(doc_id)"),
+            "note": "같은 파일로 앞서 연 문서입니다 — 넣어 둔 번역문은 그대로 있고 남은 덩어리만 받으면 됩니다"}
 
 
 def t_segments(a):
@@ -436,6 +484,11 @@ def t_build(a):
     if isinstance(fmts, str):
         fmts = [x.strip() for x in fmts.split(",") if x.strip()]
     stem = a.get("filename") or (re.sub(r"\.[A-Za-z0-9]+$", "", m["name"] or "document") + "_" + lang)
+    if a.get("merge"):
+        return _merge(doc_id, m, segs, tr, fmts, stem, lang, a)
+    stage = bool(a.get("stage"))
+    if stage and (kind != "pdf" or not a.get("pages")):
+        raise ValueError("stage는 PDF 원본에서 pages(예: 1-50)와 함께 씁니다")
     report = {}
     sel = _pages_sel(a.get("pages"), m["pages"] or 0) if kind == "pdf" else None
     if kind == "pdf":
@@ -450,14 +503,25 @@ def t_build(a):
             remap = {p: i + 1 for i, p in enumerate(sel)}
             segs = [dict(s, id=s["id"], page=remap[s["page"]]) for s in segs if s.get("page") in remap]
     files, t0 = [], time.time()
+    lay = None  # Word·PPT를 함께 만들 때 쪽 배치(바탕 그림 그리기가 가장 오래 걸림)를 한 번만 계산(1.5.0)
+    first = sel[0] if sel else 1
     for f in fmts:
         if kind == "pdf" and f == "pdf":
             out, rep = pdfx.build(data, segs, tr, lang)
             report["pdf"] = {"shrunk": len(rep["shrunk"]), "shrunk_ids": [x["id"] for x in rep["shrunk"] if x["scale"] < 0.8][:30],
                              "overflow_ids": rep["overflow"][:30]}
+            if stage:
+                store.put_bytes(f"stg:{doc_id}:pdf:{first:05d}", out)
+                continue
         elif kind == "pdf" and f in ("docx", "pptx"):
             from tl import officex
-            out = (officex.to_docx if f == "docx" else officex.to_pptx)(data, segs, tr, lang)
+            if lay is None:
+                lay = officex.layout(data, segs, tr, lang)
+                if stage:
+                    store.put_bytes(f"stg:{doc_id}:lay:{first:05d}", officex.dump_pages(lay))
+            if stage:
+                continue
+            out = (officex.to_docx if f == "docx" else officex.to_pptx)(data, segs, tr, lang, pages=lay)
         elif kind == "hwpx" and f == "hwpx":
             out, rep = hwpx.build(data, tr, lang)
         elif kind in ("eml", "msg", "html") and f == OUT_FMT.get(kind, kind):
@@ -466,15 +530,7 @@ def t_build(a):
             out, rep = ooxml.build(data, kind, tr, lang)
         else:
             raise ValueError(f"{kind} 원본에서는 {f}를 만들 수 없습니다 — {OUT_FMT.get(kind, kind)}로 만듭니다")
-        key = f"out:{doc_id}:{f}"
-        n = store.put_bytes(key, out)
-        fname = f"{stem}.{f}"
-        urls = [sign({"m": "get", "k": key, "n": fname, "p": i}) for i in range(-(-len(out) // PART))]
-        files.append({"format": f, "filename": fname, "bytes": len(out), "url": urls[0] if len(urls) == 1 else None,
-                      "part_urls": urls if len(urls) > 1 else None,
-                      "how": (f'curl -sS -o "{fname}" "{urls[0]}"' if len(urls) == 1 else
-                              " && ".join(f'curl -sS "{u}" >> "{fname}"' for u in urls))})
-        store.touch(f"{key}:n")
+        files.append(_store_out(doc_id, f, f"{stem}.{f}", out))
     # 점검
     want = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
     missing = [s["id"] for s in want if s["id"] not in tr]
@@ -497,9 +553,127 @@ def t_build(a):
             if not tr:
                 report["mode"] = ("번역 없이 변환 — PDF는 그림 그대로 두고 보이지 않는 글자 층을 넣어 찾기·복사가 되게, "
                                   "Word·PPT는 인식 글을 고칠 수 있는 글상자로 넣었습니다(인식 오류는 원문 그림과 대조해 고치세요)")
-    _touch(doc_id, m)
+    if stage:
+        last = sel[-1]
+        stg = [x for x in (m.get("stg") or []) if x[0] != first] + [[first, last]]
+        m["stg"] = sorted(stg)
+        m["stg_fmts"] = sorted(set(m.get("stg_fmts") or []) | set(fmts))
+        _touch(doc_id, m)
+        done = sum(b - a + 1 for a, b in m["stg"])
+        return {"staged": f"{first}-{last}", "staged_pages": m["stg"], "pages_done": done, "pages_total": m["pages"],
+                "check": report, "next": ("다음 쪽 묶음을 stage로 만드세요" if done < (m["pages"] or 0) else
+                                          "doc_build(doc_id, formats, merge=true)로 한 파일로 합치세요")}
+    return _finish(doc_id, m, files, report, a)
+
+
+def _store_out(doc_id, f, fname, out):
+    key = f"out:{doc_id}:{f}"
+    store.put_bytes(key, out)
+    return _file_row(key, f, fname, len(out))
+
+
+def _file_row(key, f, fname, size):
+    urls = [sign({"m": "get", "k": key, "n": fname, "p": i}) for i in range(-(-size // PART))]
+    return {"format": f, "filename": fname, "bytes": size, "url": urls[0] if len(urls) == 1 else None,
+            "part_urls": urls if len(urls) > 1 else None,
+            "how": (f'curl -sS -o "{fname}" "{urls[0]}"' if len(urls) == 1 else
+                    " && ".join(f'curl -sS "{u}" >> "{fname}"' for u in urls))}
+
+
+def _finish(doc_id, m, files, report, a):
+    """만든 파일을 문서 정보에 적고, keep_hours면 결과만 남기고 원본·덩어리·번역문을 지운다(1.5.0 — 클라우드 번역)."""
+    m["files"] = [{"format": x["format"], "filename": x["filename"], "bytes": x["bytes"]} for x in files]
     store.incr(f"use:{_month()}:builds")
-    return {"files": files, "check": report, "link_expires_min": 60}
+    kh = a.get("keep_hours")
+    if not kh:
+        _touch(doc_id, m)
+        for x in files:
+            store.touch_bytes(f"out:{doc_id}:{x['format']}")
+        return {"files": files, "check": report, "link_expires_min": 60}
+    hours = max(1, min(KEEP_MAX_H, int(kh)))
+    used = store.db_bytes()
+    if used > KEEP_SOFT:  # 보관소가 많이 찼으면 기본 시간만 둔다
+        hours = max(1, TTL // 3600)
+        report["keep_note"] = f"보관소가 {used // 1_000_000}MB 차 있어 결과를 {hours}시간만 남깁니다"
+    ttl = hours * 3600
+    for x in files:
+        store.touch_bytes(f"out:{doc_id}:{x['format']}", ttl)
+    for k in ("src", "seg"):
+        store.del_bytes(f"{k}:{doc_id}")
+    _drop_staged(doc_id, m)
+    store.delete(f"tr:{doc_id}")
+    m["final"] = True
+    m["keep_until"] = int(time.time()) + ttl
+    store.put_json(f"doc:{doc_id}:meta", m, ttl)
+    if m.get("uid"):
+        store.touch(f"up:{m['uid']}:doc", ttl)
+    return {"files": files, "check": report, "link_expires_min": 60, "kept_hours": hours,
+            "kept_until_kst": time.strftime("%Y-%m-%d %H:%M", time.gmtime(m["keep_until"] + 9 * 3600)),
+            "note": "결과 파일만 남겼습니다 — 받기 주소가 만료되면 doc_files(doc_id)로 새로 받습니다. 원본·번역문은 지웠습니다"}
+
+
+def _drop_staged(doc_id, m):
+    for a0, _ in m.get("stg") or []:
+        store.del_bytes(f"stg:{doc_id}:pdf:{a0:05d}")
+        store.del_bytes(f"stg:{doc_id}:lay:{a0:05d}")
+    m["stg"] = []
+
+
+def _merge(doc_id, m, segs, tr, fmts, stem, lang, a):
+    """stage로 쌓아 둔 쪽 묶음을 한 파일로(1.5.0 — 50쪽씩 나눠 만든 긴 PDF). PDF는 이어 붙이고, Word·PPT는 쌓아 둔 쪽 배치로 다시 엮는다."""
+    import pymupdf
+    from tl import officex
+    parts = sorted(m.get("stg") or [])
+    if not parts:
+        raise ValueError("쌓아 둔 쪽 묶음이 없습니다 — doc_build(pages, stage=true)로 먼저 만드세요")
+    covered = sorted({p for a0, b0 in parts for p in range(a0, b0 + 1)})
+    files, report, t0 = [], {}, time.time()
+    pages = None
+    for f in fmts:
+        if f == "pdf":
+            base = pymupdf.open()
+            for a0, _ in parts:
+                b = store.get_bytes(f"stg:{doc_id}:pdf:{a0:05d}")
+                if b is None:
+                    raise ValueError(f"{a0}쪽부터의 PDF 묶음이 없습니다 — stage를 formats에 pdf를 넣어 다시 만드세요")
+                base.insert_pdf(pymupdf.open(stream=b, filetype="pdf"))
+            out = base.tobytes(garbage=3, deflate=True)
+        elif f in ("docx", "pptx"):
+            if pages is None:
+                pages = []
+                for a0, _ in parts:
+                    b = store.get_bytes(f"stg:{doc_id}:lay:{a0:05d}")
+                    if b is None:
+                        raise ValueError(f"{a0}쪽부터의 Word·PPT 묶음이 없습니다 — stage를 formats에 docx·pptx를 넣어 다시 만드세요")
+                    pages += officex.load_pages(b)
+            out = (officex.to_docx if f == "docx" else officex.to_pptx)(None, None, None, lang, pages=pages)
+        else:
+            raise ValueError("merge는 PDF 원본의 pdf·docx·pptx만 합칩니다")
+        files.append(_store_out(doc_id, f, f"{stem}.{f}", out))
+    want = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
+    missing = [s["id"] for s in want if s["id"] not in tr]
+    report.update({"merged_pages": len(covered), "pages_total": m["pages"],
+                   "pages_missing": [p for p in range(1, (m["pages"] or 0) + 1) if p not in set(covered)][:50],
+                   "missing_translation": len(missing), "missing_ids": missing[:30], "seconds": round(time.time() - t0, 1)})
+    _drop_staged(doc_id, m)
+    return _finish(doc_id, m, files, report, a)
+
+
+def t_files(a):
+    doc_id = a["doc_id"]
+    m = _meta(doc_id, work=False)
+    rows = []
+    for x in m.get("files") or []:
+        key = f"out:{doc_id}:{x['format']}"
+        if store.get_json(f"{key}:n") is None:
+            continue
+        rows.append(_file_row(key, x["format"], x["filename"], x["bytes"]))
+    if not rows:
+        raise ValueError("받을 결과 파일이 없습니다 — 보관 기간이 지났거나 아직 doc_build를 하지 않았습니다")
+    out = {"doc_id": doc_id, "files": rows, "link_expires_min": 60}
+    if m.get("keep_until"):
+        out["kept_until_kst"] = time.strftime("%Y-%m-%d %H:%M", time.gmtime(m["keep_until"] + 9 * 3600))
+    return out
 
 
 def t_close(a):
@@ -509,12 +683,15 @@ def t_close(a):
         store.del_bytes(f"{k}:{doc_id}")
     for f in ("pdf", "docx", "pptx", "xlsx", "hwpx", "eml", "html"):
         store.del_bytes(f"out:{doc_id}:{f}")
+    _drop_staged(doc_id, m)
     store.delete(f"doc:{doc_id}:meta", f"tr:{doc_id}")
+    if m.get("uid"):
+        store.delete(f"up:{m['uid']}:doc")
     return {"deleted": bool(m)}
 
 
 HANDLERS = {"doc_upload": t_upload, "doc_open": t_open, "doc_segments": t_segments, "doc_put": t_put,
-            "doc_build": t_build, "doc_close": t_close}
+            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close}
 
 
 def call_tool(name: str, a: dict) -> dict:
