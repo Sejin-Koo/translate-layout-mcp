@@ -1,0 +1,283 @@
+"""그림·스캔 위 글자 다루기(numpy) — 바탕색·글자색·굵기 재기, 글을 둘러싼 상자 찾기, 원래 글자 화소만 지우기.
+
+2026-12-04 사용자 지적(그림 번역본): 도형 외곽선이 가려짐, 한 도형 안 글자 크기가 제각각, 원본에 없는 바탕색이 칠해짐,
+제목 글자가 작아짐. 원인은 ① 글자 자리를 둘레 견본의 중앙값 색으로 네모나게 덮어(상자 둘레선·테두리색이 섞임)
+② 한 도형 안의 줄을 따로 덩어리로 만들어 줄마다 따로 줄이고 ③ 그림 안 크기를 모두 대표 크기로 맞춘 것.
+대책: 글자 화소만 바탕색으로 지우고(선·테두리는 그대로), 도형 안 줄은 한 덩어리로 묶어 도형 안쪽 전체를 자리로 쓰며,
+크기는 대표 크기와 가까울 때만 맞춘다.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pymupdf
+
+DEBUG = None  # 개발용: 목록을 넣으면 상자 찾기 기록을 남김
+
+
+def to_array(pix: pymupdf.Pixmap) -> np.ndarray:
+    """Pixmap → 높이×너비×3(uint8, 복사본)."""
+    if pix.colorspace is None or pix.colorspace.n != 3:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+    if pix.alpha:
+        pix = pymupdf.Pixmap(pix, 0)
+    a = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride // pix.n if pix.stride else pix.width, pix.n)
+    return np.array(a[:, :pix.width, :3])
+
+
+def to_pixmap(a: np.ndarray) -> pymupdf.Pixmap:
+    a = np.ascontiguousarray(a[:, :, :3], dtype=np.uint8)
+    return pymupdf.Pixmap(pymupdf.csRGB, a.shape[1], a.shape[0], a.tobytes(), 0)
+
+
+def _clip(a, x0, y0, x1, y1):
+    H, W = a.shape[:2]
+    return max(0, int(x0)), max(0, int(y0)), min(W, int(np.ceil(x1))), min(H, int(np.ceil(y1)))
+
+
+def ring_bg(a: np.ndarray, box, gap: int = 2, width: int = 5) -> np.ndarray:
+    """글 상자의 바탕색. 상자를 글자 높이의 절반만큼 넓힌 곳에서 가장 흔한 '실제 색'을 고른다 — 압축 그림은 글자 둘레가
+    얼룩져 상자 안만 보면 바탕이 흐려지고(2026-12-04 실측: 지운 자리가 바탕보다 밝은 얼룩으로 남음), 바깥 띠만 보면 한쪽에 붙은
+    도형 테두리 색이 잡힌다('Cell membrane' 아래 상자 테두리). 같은 색이 드물면(사진 스캔) 16단계로 묶은 최빈값의 중앙값. gap·width는 옛 호출 호환용."""
+    x0, y0, x1, y1 = box
+    e = 0.5 * max(1.0, y1 - y0)
+    X0, Y0, X1, Y1 = _clip(a, x0 - e, y0 - e, x1 + e, y1 + e)
+    px = a[Y0:Y1, X0:X1].reshape(-1, 3)
+    if not len(px):
+        return np.array([255, 255, 255], float)
+    q = px.astype(np.int64)
+    key = (q[:, 0] << 16) | (q[:, 1] << 8) | q[:, 2]
+    vals, cnt = np.unique(key, return_counts=True)
+    if cnt.max() >= 0.15 * len(px):
+        k = vals[np.argmax(cnt)]
+        return np.array([(k >> 16) & 255, (k >> 8) & 255, k & 255], float)
+    q = (px >> 4).astype(np.int32)
+    key = (q[:, 0] << 8) | (q[:, 1] << 4) | q[:, 2]
+    vals, cnt = np.unique(key, return_counts=True)
+    return np.median(px[key == vals[np.argmax(cnt)]], axis=0)
+
+
+def fg_color(a: np.ndarray, box, bg) -> np.ndarray:
+    x0, y0, x1, y1 = _clip(a, *box)
+    blk = a[y0:y1, x0:x1].reshape(-1, 3).astype(float)
+    if not len(blk):
+        return np.zeros(3)
+    d = np.abs(blk - bg).sum(axis=1)
+    if d.max() < 60:
+        return np.zeros(3) if bg.sum() > 380 else np.full(3, 255.0)
+    sel = blk[d >= 0.75 * d.max()]
+    return np.median(sel, axis=0)
+
+
+def text_mask(blk: np.ndarray, bg, fg, loose: bool = False) -> np.ndarray:
+    """바탕→글자색 사이에 놓인 화소(글자와 그 번짐)만 참. 테두리처럼 다른 색 선은 거른다."""
+    v = (np.asarray(fg, float) - np.asarray(bg, float))
+    n2 = float((v * v).sum()) or 1.0
+    p = blk.astype(float) - bg
+    t = (p @ v) / n2
+    perp = np.sqrt(np.maximum(0.0, (p * p).sum(axis=-1) - t * t * n2))
+    tol = max(30.0, 0.25 * np.sqrt(n2))  # 색이 다른 도형 테두리(주황·초록 등)는 바탕→글자색 선에서 벗어나 걸러진다
+    return (t > (0.02 if loose else 0.15)) & (perp < tol)
+
+
+def ink(a: np.ndarray, box, bg, fg) -> float:
+    """글자 화소 비율(굵은 글자는 획이 두꺼워 커진다)."""
+    x0, y0, x1, y1 = _clip(a, *box)
+    blk = a[y0:y1, x0:x1]
+    if not blk.size:
+        return 0.0
+    v = np.asarray(fg, float) - bg
+    n2 = float((v * v).sum()) or 1.0
+    t = ((blk.astype(float) - bg) @ v) / n2
+    return float((t > 0.5).mean())
+
+
+def stroke(a: np.ndarray, box, bg, fg) -> float:
+    """획 굵기 ÷ 글자 높이 — 가로로 이어진 글자 화소 길이의 중앙값. 굵은 글자는 1.4배 안팎 커진다."""
+    x0, y0, x1, y1 = _clip(a, *box)
+    blk = a[y0:y1, x0:x1]
+    if blk.shape[0] < 4 or blk.shape[1] < 4:
+        return 0.0
+    v = np.asarray(fg, float) - bg
+    n2 = float((v * v).sum()) or 1.0
+    on = (((blk.astype(float) - bg) @ v) / n2) > 0.5
+    pad = np.zeros((on.shape[0], 1), bool)
+    e = np.diff(np.hstack([pad, on, pad]).astype(np.int8), axis=1)
+    starts, ends = np.where(e == 1), np.where(e == -1)
+    runs = ends[1] - starts[1]
+    if len(runs) < 6:
+        return 0.0
+    return float(np.median(runs)) / blk.shape[0]
+
+
+def _far(a_line: np.ndarray, bg, thr=50.0) -> np.ndarray:
+    return np.abs(a_line.astype(float) - bg).sum(axis=-1) > thr
+
+
+def find_box(a: np.ndarray, box, bg, busy: np.ndarray):
+    """글을 둘러싼 도형(테두리 있는 상자·원)을 찾는다. 돌려주는 값: (x0, y0, x1, y1, 모양) 또는 None.
+
+    글 상자 가장자리에서 왼·오른·위·아래로 광선을 쏴 바탕색과 크게 다른(다른 글자가 아닌) 첫 화소를 테두리로 본다.
+    네 변이 곧게 이어지면 네모, 네 방향 모두 닿기만 하면 원(안쪽 70%만 씀)."""
+    H, W = a.shape[:2]
+    x0, y0, x1, y1 = [int(round(v)) for v in box]
+    w, h = max(1, x1 - x0), max(1, y1 - y0)
+    lim_x, lim_y = int(0.45 * W), int(0.45 * H)
+
+    def hit_h(y, sign):
+        y = min(H - 1, max(0, int(y)))
+        if sign > 0:
+            xs = np.arange(min(W, x1 + 1), min(W, x1 + 1 + lim_x))
+        else:
+            xs = np.arange(max(0, x0 - 1), max(-1, x0 - 1 - lim_x), -1)
+        if not len(xs):
+            return None
+        f = _far(a[y, xs], bg) & ~busy[y, xs]
+        i = np.argmax(f)
+        return int(xs[i]) if f[i] else None
+
+    def hit_v(x, sign):
+        x = min(W - 1, max(0, int(x)))
+        if sign > 0:
+            ys = np.arange(min(H, y1 + 1), min(H, y1 + 1 + lim_y))
+        else:
+            ys = np.arange(max(0, y0 - 1), max(-1, y0 - 1 - lim_y), -1)
+        if not len(ys):
+            return None
+        f = _far(a[ys, x], bg) & ~busy[ys, x]
+        i = np.argmax(f)
+        return int(ys[i]) if f[i] else None
+
+    def med(vals):
+        vals = [v for v in vals if v is not None]
+        return int(np.median(vals)) if len(vals) >= 2 else None
+
+    ys = [y0 + 0.3 * h, (y0 + y1) / 2, y1 - 0.3 * h]
+    xs = [x0 + 0.2 * w, (x0 + x1) / 2, x1 - 0.2 * w]
+    L, R = med([hit_h(y, -1) for y in ys]), med([hit_h(y, 1) for y in ys])
+    T, B = med([hit_v(x, -1) for x in xs]), med([hit_v(x, 1) for x in xs])
+    if DEBUG is not None:
+        DEBUG.append({"box": [round(v) for v in box], "LRTB": (L, R, T, B)})
+    if None in (L, R, T, B):
+        return None
+    bw, bh = R - L, B - T
+    if bw < w or bh < h or bw * bh > 0.4 * W * H:
+        return None
+
+    def edge_frac(vals2d):
+        return float(vals2d.max(axis=0).mean()) if vals2d.size else 0.0
+
+    def row_far(y, xa, xb):
+        ya, yb = max(0, y - 1), min(H, y + 2)
+        return _far(a[ya:yb, xa:xb], bg)
+
+    def col_far(x, ya, yb):
+        xa, xb = max(0, x - 1), min(W, x + 2)
+        return _far(a[ya:yb, xa:xb], bg).T
+
+    ix0, ix1 = int(L + 0.12 * bw), int(R - 0.12 * bw)
+    iy0, iy1 = int(T + 0.15 * bh), int(B - 0.15 * bh)
+    sides = [edge_frac(row_far(T, ix0, ix1)), edge_frac(row_far(B, ix0, ix1)),
+             edge_frac(col_far(L, iy0, iy1)), edge_frac(col_far(R, iy0, iy1))]
+    # 네모 변 바로 안쪽은 바탕색이어야 한다(속이 찬 원은 맨 위 줄 바깥이 흰색이라 변처럼 보이므로 거른다)
+    def near(blk):
+        return float((~_far(blk, bg)).mean()) if blk.size else 0.0
+    inner = [near(a[min(H - 1, T + 4), ix0:ix1]), near(a[max(0, B - 4), ix0:ix1]),
+             near(a[iy0:iy1, min(W - 1, L + 4)]), near(a[iy0:iy1, max(0, R - 4)])]
+    if DEBUG is not None:
+        DEBUG[-1].update(sides=[round(v, 2) for v in sides], inner=[round(v, 2) for v in inner])
+    if min(sides) >= 0.5 and min(inner) >= 0.6:
+        return (L, T, R, B, "rect")
+    # 원·둥근 도형: 네 방향 거리가 엇비슷하고 테두리 색이 같을 때만
+    cols = [a[int((y0 + y1) / 2), L], a[int((y0 + y1) / 2), R], a[T, int((x0 + x1) / 2)], a[B, int((x0 + x1) / 2)]]
+    spread = max(np.abs(c.astype(float) - cols[0]).sum() for c in cols)
+    if spread < 120 and 0.6 < bw / max(1, bh) < 1.7:
+        cx, cy = (L + R) / 2, (T + B) / 2
+        return (int(cx - 0.36 * bw), int(cy - 0.36 * bh), int(cx + 0.36 * bw), int(cy + 0.36 * bh), "round")
+    return None
+
+
+def free_x(a: np.ndarray, box, bg, busy: np.ndarray, cap: float) -> tuple[int, int]:
+    """글 상자 왼쪽·오른쪽으로 비어 있는(바탕색) 거리(화소), cap까지."""
+    H, W = a.shape[:2]
+    x0, y0, x1, y1 = [int(round(v)) for v in box]
+    rows = slice(max(0, y0), min(H, y1 + 1))
+    out = []
+    for xs in (np.arange(max(0, x0 - 1), max(-1, x0 - 1 - int(cap)), -1), np.arange(min(W, x1 + 1), min(W, x1 + 1 + int(cap)))):
+        if not len(xs):
+            out.append(0)
+            continue
+        f = (_far(a[rows][:, xs], bg, 60) & ~busy[rows][:, xs]).any(axis=0)
+        out.append(int(np.argmax(f)) if f.any() else len(xs))
+    return out[0], out[1]
+
+
+def _long_runs(mask: np.ndarray, axis: int, minlen: float, lo: int = -1, hi: int = 10 ** 9) -> np.ndarray:
+    """axis 방향(0=세로, 1=가로)으로 minlen 화소 이상 이어지고, [lo, hi] 밖까지 뻗은 참 구간만 참
+    (글자와 그 번짐으로 이어진 구간은 글 상자 안에서 끝나므로 걸러진다)."""
+    mm = mask if axis == 0 else mask.T
+    n, w = mm.shape
+    out = np.zeros_like(mm)
+    if n < minlen:
+        return out if axis == 0 else out.T
+    pad = np.zeros((1, w), bool)
+    d = np.diff(np.vstack([pad, mm, pad]).astype(np.int8), axis=0)
+    for c in np.where((mm.sum(axis=0) >= minlen))[0]:
+        st = np.where(d[:, c] == 1)[0]
+        en = np.where(d[:, c] == -1)[0]
+        for a0, b0 in zip(st, en):
+            if b0 - a0 >= minlen and (a0 < lo or b0 > hi):
+                out[a0:b0, c] = True
+    return out if axis == 0 else out.T
+
+
+def erase(a: np.ndarray, box, pad: float = 0.0) -> bool:
+    """상자 안의 글자 화소만 둘레 바탕색으로 바꾼다(제자리 수정). 선·도형 테두리는 색이 다르거나 상자 밖까지 곧게 이어져 남는다."""
+    x0, y0, x1, y1 = box
+    h = max(1.0, y1 - y0)
+    p = max(1.0, pad)
+    bx = _clip(a, x0 - p, y0 - p, x1 + p, y1 + p)
+    if bx[2] <= bx[0] or bx[3] <= bx[1]:
+        return False
+    bg = ring_bg(a, (x0, y0, x1, y1))
+    fg = fg_color(a, bx, bg)
+    blk = a[bx[1]:bx[3], bx[0]:bx[2]]
+    core = text_mask(blk, bg, fg)
+    halo = text_mask(blk, bg, fg, loose=True)
+    grow = core.copy()  # 글자 둘레 번짐까지(글자 높이의 8%, 2~12화소)
+    for _ in range(int(min(12, max(2, round(0.08 * h))))):
+        g2 = grow.copy()
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            g2 |= np.roll(np.roll(grow, dy, 0), dx, 1)
+        grow = g2
+    dist = np.abs(blk.astype(float) - bg).sum(axis=-1)
+    # 글자 바로 둘레의 번짐과 압축 얼룩(바탕보다 어두운 테두리 얼룩 포함). 압축 그림은 얼룩이 글자에서 꽤 멀리까지 번져
+    # 글 상자(조금 넓힌) 안에서 바탕과 다른 화소는 모두 지운다 — 상자 밖으로 이어지는 선은 아래에서 지킨다
+    m = core | (grow & halo) | (dist > 20)
+    # 도형 테두리·구분선·눈금선: 글자 높이보다 길게 곧게 이어지는 선(세로 1.3배, 가로 3배 이상)은 지우지 않는다.
+    # 글 상자 밖까지 넓혀 재야 상자 안에서 끊긴 선도 알아본다(2026-12-04 실측: 글이 상자 테두리에 걸친 칸에서 테두리가 끊김)
+    ex = _clip(a, bx[0] - 1.5 * h, bx[1] - 1.5 * h, bx[2] + 1.5 * h, bx[3] + 1.5 * h)
+    big = np.abs(a[ex[1]:ex[3], ex[0]:ex[2]].astype(float) - bg).sum(axis=-1) > 40
+    oy, ox = bx[1] - ex[1], bx[0] - ex[0]
+    q = 0.3 * h
+    keep = (_long_runs(big, 0, 1.3 * h, int(oy - q), int(oy + (bx[3] - bx[1]) + q))
+            | _long_runs(big, 1, 3.0 * h, int(ox - q), int(ox + (bx[2] - bx[0]) + q)))
+    k2 = keep.copy()  # 선 가장자리의 번진 화소까지
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        k2 |= np.roll(np.roll(keep, dy, 0), dx, 1)
+    # 선 위에 겹친 진한 글자 화소는 지운다(선 색이 글자색과 다르면 선은 남고 글자 조각만 사라진다)
+    v = np.asarray(fg, float) - bg
+    strong = (((blk.astype(float) - bg) @ v) / (float((v * v).sum()) or 1.0)) > 0.5
+    m &= ~(k2[oy:oy + m.shape[0], ox:ox + m.shape[1]] & ~(strong & core))
+    # 채울 색: 둘레에서 바탕에 가까운 화소들의 평균 — 압축 그림은 바탕에 잔무늬가 있어 최빈값 한 색으로 칠하면 얼룩처럼 보인다
+    # (글 상자 바깥 띠에서 — 상자 안은 글자 둘레 얼룩이 섞여 어둡다)
+    exa = a[ex[1]:ex[3], ex[0]:ex[2]].astype(float)
+    ring = np.ones(exa.shape[:2], bool)
+    ring[oy:oy + m.shape[0], ox:ox + m.shape[1]] = False
+    ring &= np.abs(exa - bg).sum(axis=-1) <= 24
+    fill = exa[ring].mean(axis=0) if ring.sum() >= 20 else bg
+    blk[m] = np.round(fill).astype(np.uint8)
+    return True
+
+
+def hexc(c) -> str:
+    return "#%02X%02X%02X" % tuple(int(max(0, min(255, round(float(v))))) for v in list(c)[:3])

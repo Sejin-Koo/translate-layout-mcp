@@ -351,7 +351,9 @@ def _unframe(f, rot) -> pymupdf.Rect:
 def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
     """번역문이 들어갈 자리(글 방향 기준). 아래로는 바로 아래 덩어리 앞까지, 한 줄짜리 왼쪽 정렬 글과
     표 칸은 오른쪽으로 옆 덩어리(없으면 글 영역·표 끝) 앞까지 늘린다."""
-    if seg.get("ocr"):  # 인식한 글자 자리(그림 위) — 바탕색으로 덮은 칸 안에서만(조금 넓혀 글자 끝이 남지 않게)
+    if seg.get("ocr", {}).get("room"):  # 그림 속 글: 도형 안쪽(또는 비어 있는 만큼 넓힌 글 상자)
+        return pymupdf.Rect(seg["ocr"]["room"])
+    if seg.get("ocr"):  # 인식한 글자 자리(스캔 쪽) — 바탕색으로 덮은 칸 안에서만(조금 넓혀 글자 끝이 남지 않게)
         r = pymupdf.Rect(seg["bbox"])
         return pymupdf.Rect(r.x0 - 1.5, r.y0 - 1, r.x1 + 1.5, r.y1 + 1.5)
     rot = seg.get("rot", 0)
@@ -390,10 +392,10 @@ p {margin: 0;}
 """
 
 
-def _css(s) -> str:
+def _css(s, size: float | None = None) -> str:
     lh = min(max(s.get("lh") or 1.2, 1.15), 1.9)
     return CSS_BASE + (
-        f"p {{font-size:{s['size']}pt; line-height:{lh}; color:{s['color']}; text-align:{s['align']};"
+        f"p {{font-size:{round(size or s['size'], 2)}pt; line-height:{lh}; color:{s['color']}; text-align:{s['align']};"
         f"{'font-weight:bold;' if s['bold'] else ''}{'font-style:italic;' if s['italic'] else ''}}}")
 
 
@@ -435,6 +437,86 @@ def measure(doc, pl: dict) -> None:
             r["spare"], r["scale"] = spare, scale
 
 
+def fit_ocr(doc, pl: dict, arch) -> None:
+    """그림 속 글: ① 같은 크기 글끼리 줄이는 비율을 맞추고(도형마다 글자 크기가 들쭉날쭉하지 않게)
+    ② 도형 안 글은 위아래 가운데로 옮긴다. 결과는 row의 css·room·scale·spare에 반영."""
+    scratch = pymupdf.open()
+    for pno, rows in pl.items():
+        rs = [r for r in rows if not r.get("hidden") and r["seg"].get("ocr", {}).get("room")]
+        if not rs:
+            continue
+        cb = doc[pno].cropbox
+        pg = scratch.new_page(width=cb.width, height=cb.height)
+
+        def put(r, size):
+            css = _css(r["seg"], size)
+            return css, pg.insert_htmlbox(r["room"], r["html"], css=css, archive=arch, scale_low=0.4)
+
+        for r in rs:
+            r["css"], (r["spare"], r["scale"]) = put(r, None)
+        groups: dict = {}
+        for r in rs:
+            groups.setdefault((r["seg"]["kind"], r["seg"]["size"]), []).append(r)
+        for g in groups.values():
+            ok = sorted(r["scale"] for r in g if r["spare"] >= 0)
+            if len(g) < 2 or not ok:
+                continue
+            target = max(ok[0], 0.85 * ok[len(ok) // 2])  # 한두 칸만 유난히 좁으면 그 칸만 더 줄인다
+            for r in g:
+                if r["scale"] > target + 0.01:
+                    r["css"], (r["spare"], sc) = put(r, r["seg"]["size"] * target)
+                    r["scale"] = target * sc
+        for r in rs:
+            if r["seg"]["ocr"].get("valign") == "middle" and r["spare"] > 0.5:
+                rm = pymupdf.Rect(r["room"])
+                r["room"] = pymupdf.Rect(rm.x0, rm.y0 + r["spare"] / 2, rm.x1, rm.y1)
+
+
+def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
+    """인식한 글자를 그림에서 지운다 — 글자 화소만 둘레 바탕색으로(선·도형 테두리는 남김). 지운 덩어리 id를 돌려준다.
+    쪽에 똑바로 놓인 그림만(돌리거나 뒤집은 그림은 지우지 못해 덮개로 대신)."""
+    from . import figtext
+    by_page: dict[int, list] = {}
+    for s in segs:
+        if s.get("ocr", {}).get("lines") and (ids is None or s["id"] in ids):
+            by_page.setdefault(s["page"] - 1, []).append(s)
+    arrays, done = {}, set()
+    for pno, ss in by_page.items():
+        page = doc[pno]
+        imgs = []
+        for i in page.get_image_info(xrefs=True):
+            t = i.get("transform") or (0, 1, 1, 0, 0, 0)
+            if i.get("xref") and t[0] > 0 and t[3] > 0 and abs(t[1]) < 1e-6 and abs(t[2]) < 1e-6:
+                imgs.append(i)
+        for s in ss:
+            lines = [pymupdf.Rect(b) for b in s["ocr"]["lines"]]
+            u = pymupdf.Rect(lines[0])
+            for b in lines[1:]:
+                u |= b
+            img = next((i for i in imgs if (pymupdf.Rect(i["bbox"]) & u).get_area() >= 0.9 * u.get_area()), None)
+            if not img:
+                continue
+            x = img["xref"]
+            if x not in arrays:
+                try:
+                    arrays[x] = figtext.to_array(pymupdf.Pixmap(doc, x))
+                except Exception:  # noqa: BLE001
+                    arrays[x] = None
+            a = arrays[x]
+            if a is None:
+                continue
+            bb = pymupdf.Rect(img["bbox"])
+            kx, ky = a.shape[1] / bb.width, a.shape[0] / bb.height
+            for b in lines:
+                box = ((b.x0 - bb.x0) * kx, (b.y0 - bb.y0) * ky, (b.x1 - bb.x0) * kx, (b.y1 - bb.y0) * ky)
+                figtext.erase(a, box, pad=0.35 * (box[3] - box[1]))
+            done.add(s["id"])
+            arrays.setdefault("_dirty", set()).add(x)
+    for x in arrays.get("_dirty", set()):
+        doc[0].replace_image(x, pixmap=figtext.to_pixmap(arrays[x]))
+    return done
+
+
 def font_archive(pl: dict) -> pymupdf.Archive:
     """쓰는 글자만 남긴 글꼴로 — 원본 글꼴(6MB)을 넣는 횟수만큼 메모리가 늘어 함수가 죽는 것을 막는다."""
     import tempfile
@@ -464,6 +546,8 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
     doc = open_doc(data)
     pl = plan(doc, segs, tr, target_lang)
     arch = font_archive(pl)
+    fit_ocr(doc, pl, arch)
+    cleaned = clean_images(doc, segs, {r["seg"]["id"] for rows in pl.values() for r in rows if r.get("changed") and r["seg"].get("ocr")})
     report = {"placed": 0, "shrunk": [], "overflow": []}
     for pno, page in enumerate(doc):
         rows = pl.get(pno) or []
@@ -492,11 +576,11 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
                         break
                     fs *= 0.8
                 continue
-            if s.get("ocr"):  # 그림 위 글자: 바탕색으로 덮고 그 위에 쓴다
+            if s.get("ocr") and s["id"] not in cleaned:  # 그림에서 지우지 못한 글자: 바탕색으로 덮는다
                 rc = (pymupdf.Rect(s["bbox"]) + (-0.6, -0.5, 0.6, 0.6)) & page.cropbox  # 둘레 선을 덮지 않게 조금만 넓힘
                 page.draw_rect(rc, color=None, fill=_rgb(s["ocr"]["bg"]), overlay=True)
-            spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch, scale_low=0.5,
-                                               rotate=r["seg"].get("rot", 0))
+            spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
+                                               scale_low=0.4 if s.get("ocr") else 0.5, rotate=r["seg"].get("rot", 0))
             report["placed"] += 1
             if spare < 0:
                 report["overflow"].append(r["seg"]["id"])
@@ -522,7 +606,11 @@ def page_backgrounds(data: bytes, dpi: int = 150, segs: list[dict] | None = None
                     page.add_redact_annot(pymupdf.Rect(b["bbox"]), fill=False)
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                                   text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    cleaned = clean_images(doc, [s for ss in covers.values() for s in ss])
+    for pno, page in enumerate(doc):
         for s in covers.get(pno, []):
+            if s["id"] in cleaned:
+                continue
             rc = (pymupdf.Rect(s["bbox"]) + (-0.6, -0.5, 0.6, 0.6)) & page.cropbox
             page.draw_rect(rc, color=None, fill=_rgb(s["ocr"]["bg"]), overlay=True)
         out.append(page.get_pixmap(dpi=dpi).tobytes("png"))

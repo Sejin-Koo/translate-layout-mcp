@@ -14,13 +14,18 @@ import statistics
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import pymupdf
+
+from . import figtext
 
 OCR_URL = os.environ.get("OCR_URL", "https://web-reader-mcp-five.vercel.app/api/mcp")
 OCR_KEY = os.environ.get("OCR_KEY", "")
 DPI = 200
 LETTER = re.compile(r"[A-Za-zÀ-ɏͰ-ϿЀ-ӿ가-힣぀-ヿ一-鿿]")
 _CTX = None
+BOLD_RATIO = 1.18
+DEBUG_STROKE = None  # 개발용
 
 
 def configured() -> bool:
@@ -137,15 +142,187 @@ def _group(lines, sparse):
     return out
 
 
+_DESC = re.compile(r"[gjpqyQ,;()\[\]{}|@$]")
+_ASC = re.compile(r"[A-Z0-9bdfhklt/&→%#!?]")
+_HANGUL = re.compile(r"[가-힣]")
+
+
+def _em(text: str, h: float) -> float:
+    """인식 줄 상자 높이(글자 잉크 높이) → 글자 크기(em). 내림자(g·p·y·괄호)·올림자(대문자·b·d·숫자) 유무로 잉크가 em의 몇 배인지 다르다."""
+    if _HANGUL.search(text):
+        return h / 0.9
+    d, a = bool(_DESC.search(text)), bool(_ASC.search(text))
+    if d and a:
+        return h / 0.98
+    if a:
+        return h / 0.75
+    if d:
+        return h / 0.78
+    return h / 0.56
+
+
+def _join(texts):
+    """도형 안 줄을 한 문장으로 — 줄 끝 하이픈(Anti-neuro- / inflammatory)은 붙여 쓴다."""
+    out = ""
+    for t in texts:
+        t = t.strip()
+        if not out:
+            out = t
+        elif out.endswith("-") and t[:1].isalpha():
+            out += t
+        else:
+            out += " " + t
+    return out
+
+
+def _same_box(p, q) -> bool:
+    """두 줄에서 찾은 도형이 같은 도형인지 — 광선이 닿은 자리가 몇 화소씩 달라도 겹침이 크면 같다."""
+    ix = max(0, min(p[2], q[2]) - max(p[0], q[0])) * max(0, min(p[3], q[3]) - max(p[1], q[1]))
+    a1 = (p[2] - p[0]) * (p[3] - p[1])
+    a2 = (q[2] - q[0]) * (q[3] - q[1])
+    return ix > 0.8 * min(a1, a2)
+
+
+def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
+    """그림 속 글자 → 덩어리. 같은 도형(테두리 상자·원) 안의 줄은 한 덩어리로 묶고 도형 안쪽 전체를 자리로 쓴다."""
+    a = figtext.to_array(pix)
+    Wl = layout.get("width") or pix.width
+    Hl = layout.get("height") or pix.height
+    fx, fy = pix.width / Wl, pix.height / Hl
+    sx, sy = clip.width / pix.width, clip.height / pix.height  # 화소 → pt
+    der = page.derotation_matrix
+    H, W = a.shape[:2]
+
+    def to_page(b):
+        r = pymupdf.Rect(clip.x0 + b[0] * sx, clip.y0 + b[1] * sy, clip.x0 + b[2] * sx, clip.y0 + b[3] * sy) * der
+        r.normalize()
+        return r
+
+    L = []
+    busy = np.zeros((H, W), bool)
+    for l in lines:
+        b = l["bbox"]
+        box = (b["x0"] * fx, b["y0"] * fy, b["x1"] * fx, b["y1"] * fy)
+        L.append({"l": l, "box": box})
+        m = 0.3 * (box[3] - box[1])  # 글자 번짐·인식 상자 밖으로 나온 획까지(위아래로만 넉넉히 — 옆은 도형 테두리가 붙어 있을 수 있음)
+        busy[max(0, int(box[1] - m)):int(np.ceil(box[3] + m)), max(0, int(box[0] - 1)):int(np.ceil(box[2] + 1))] = True
+    for x in L:
+        x["bg"] = figtext.ring_bg(a, x["box"])
+        x["fg"] = figtext.fg_color(a, x["box"], x["bg"])
+        x["ink"] = figtext.stroke(a, x["box"], x["bg"], x["fg"])
+        x["cont"] = figtext.find_box(a, x["box"], x["bg"], busy)
+    inks = sorted(x["ink"] for x in L)
+    ink_med = inks[len(inks) // 2] if inks else 0
+    groups = []
+    for x in sorted(L, key=lambda x: (x["box"][1], x["box"][0])):
+        c = x["cont"]
+        if c:
+            g = next((g for g in groups if g["cont"] and _same_box(g["cont"], c)), None)
+            if g:
+                g["items"].append(x)
+                continue
+            groups.append({"cont": c, "items": [x]})
+    for x in L:  # 상자를 못 찾은 줄도 중심이 이미 찾은 도형 안에 있으면 그 도형으로
+        if not x["cont"]:
+            cx, cy = (x["box"][0] + x["box"][2]) / 2, (x["box"][1] + x["box"][3]) / 2
+            for g in groups:
+                c = g["cont"]
+                if c[0] - 2 <= cx <= c[2] + 2 and c[1] - 2 <= cy <= c[3] + 2:
+                    x["cont"] = c
+                    g["items"].append(x)
+                    break
+    loose = [x for x in L if not x["cont"]]
+    by_id = {id(x["l"]): x for x in loose}
+    for g in _group([x["l"] for x in loose], True):
+        groups.append({"cont": None, "items": [by_id[id(l)] for l in g["lines"]]})
+    segs, n = [], start_n
+    for g in groups:
+        it = sorted(g["items"], key=lambda x: (x["box"][1], x["box"][0]))
+        if not any(LETTER.search(x["l"]["text"]) for x in it):  # 숫자·기호뿐인 글(인용 번호 등)은 그대로 둔다
+            continue
+        ub = [min(x["box"][0] for x in it), min(x["box"][1] for x in it), max(x["box"][2] for x in it), max(x["box"][3] for x in it)]
+        ems = sorted(_em(x["l"]["text"], (x["box"][3] - x["box"][1]) * sy) for x in it)
+        size = max(4.0, ems[(len(ems) - 1) // 2])
+        main = max(it, key=lambda x: (x["box"][2] - x["box"][0]) * (x["box"][3] - x["box"][1]))
+        bold = ink_med > 0 and statistics.median(x["ink"] for x in it) > BOLD_RATIO * ink_med
+        if DEBUG_STROKE is not None:
+            DEBUG_STROKE.append((pno + 1, round(statistics.median(x["ink"] for x in it) / (ink_med or 1), 2), _join(x["l"]["text"] for x in it)[:40]))
+        c = g["cont"]
+        if c:
+            cx0, cy0, cx1, cy1, shape = c
+            if shape == "rect":
+                pad = max(3.0, 0.07 * min(cx1 - cx0, cy1 - cy0))
+                room = (cx0 + pad, cy0 + pad, cx1 - pad, cy1 - pad)
+            else:
+                room = (cx0, cy0, cx1, cy1)
+            mid = (cx0 + cx1) / 2
+            align = "center" if all(abs((x["box"][0] + x["box"][2]) / 2 - mid) < 0.12 * (cx1 - cx0) for x in it) else "left"
+        else:
+            w = ub[2] - ub[0]
+            left, right = figtext.free_x(a, ub, main["bg"], busy, 0.6 * w)
+            cxs = [(x["box"][0] + x["box"][2]) / 2 for x in it]
+            if len(it) == 1:
+                align = "left" if ub[0] < 0.06 * W else "center"
+            else:
+                align = "center" if max(cxs) - min(cxs) < 0.04 * W else "left"
+            # 줄 간격까지 들어갈 높이(인식 상자는 잉크 높이라 그대로 쓰면 글이 작게 줄어든다) — 위아래 가운데를 지킨다
+            need = len(it) * size / sy * 1.3
+            cy = (ub[1] + ub[3]) / 2
+            ya, yb = min(ub[1], cy - need / 2), max(ub[3], cy + need / 2)
+            if len(it) > 1:  # 여러 줄 글은 원래 폭 그대로(번역문도 그 폭에서 줄을 바꿔 원래 모양을 지킨다)
+                room = (ub[0], ya, ub[2], yb)
+            elif align == "center":
+                e = 0.8 * min(left, right)
+                room = (ub[0] - e, ya, ub[2] + e, yb)
+            else:
+                room = (ub[0], ya, ub[2] + 0.8 * right, yb)
+            room = (max(0, room[0]), max(0, room[1]), min(W, room[2]), min(H, room[3]))
+        text = _join(x["l"]["text"] for x in it).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        conf = round(statistics.mean(x["l"].get("conf") or 0 for x in it))
+        n += 1
+        segs.append({"id": f"p{pno + 1}-o{n}", "page": pno + 1, "kind": kind, "rot": 0, "translate": True,
+                     "bbox": [round(v, 2) for v in to_page(ub)], "size": size, "color": figtext.hexc(main["fg"]),
+                     "bold": bool(bold), "italic": False, "lh": None, "align": align, "colors": {}, "text": text,
+                     "chars": len(text),
+                     "ocr": {"bg": figtext.hexc(main["bg"]), "conf": conf, "engine": layout.get("engine"),
+                             "lines": [[round(v, 2) for v in to_page(x["box"])] for x in it],
+                             "room": [round(v, 2) for v in to_page(room)], "box": bool(c), "valign": "middle" if c else "top"}})
+    # 크기: 대표 크기와 가까운 것만 맞춘다(제목처럼 확실히 큰 글은 그대로). 0.5pt 단위로
+    if segs:
+        sizes = sorted(x["size"] for x in segs for _ in range(max(1, x["chars"] // 10)))
+        body = sizes[len(sizes) // 2]
+        for x in segs:
+            if 0.85 * body <= x["size"] <= 1.18 * body:
+                x["size"] = body
+        # 대표 크기에서 벗어난 글(제목 등)끼리도 엇비슷하면 큰 쪽으로 맞춘다(같은 급 제목이 0.5pt씩 달라지지 않게)
+        others = sorted({x["size"] for x in segs if x["size"] != body}, reverse=True)
+        for big in others:
+            for x in segs:
+                if x["size"] != body and big / 1.15 <= x["size"] < big:
+                    x["size"] = big
+        for x in segs:
+            x["size"] = round(x["size"] * 2) / 2
+    return segs
+
+
 def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, kind: str, sparse: bool, start_n: int):
     """인식 결과(픽셀) → 덩어리(쪽 좌표). clip은 그림을 그린 쪽 영역(표시 좌표)."""
     W = layout.get("width") or pix.width
     sx = clip.width / W
     sy = clip.height / (layout.get("height") or pix.height)
+    if sparse:  # 숫자·기호뿐인 줄([13–15] 같은 인용 번호)도 도형 안 글의 일부로 함께 묶는다
+        lines = _split_columns([l for l in layout.get("lines") or [] if l.get("text", "").strip() and (l.get("conf") or 0) >= 40])
+        return _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n)
     lines = _split_columns([l for l in layout.get("lines") or [] if l.get("text") and LETTER.search(l["text"]) and (l.get("conf") or 0) >= 40])
     lines.sort(key=lambda l: (str(l.get("para")), l["bbox"]["y0"]))
     segs, n = [], start_n
     der = page.derotation_matrix
+
+    def _ln_rect(l):
+        b = l["bbox"]
+        r = pymupdf.Rect(clip.x0 + b["x0"] * sx, clip.y0 + b["y0"] * sy, clip.x0 + b["x1"] * sx, clip.y0 + b["y1"] * sy) * der
+        r.normalize()
+        return r
     for g in _group(lines, sparse):
         bx = g["box"]
         bg, fg = _colors(pix, [bx[0] * pix.width / W, bx[1] * pix.height / (layout.get("height") or pix.height),
@@ -173,7 +350,8 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
         segs.append({"id": f"p{pno + 1}-o{n}", "page": pno + 1, "kind": kind, "rot": 0, "translate": True,
                      "bbox": [round(v, 2) for v in r], "size": size, "color": fg, "bold": False, "italic": False,
                      "lh": lh if lh and 1.0 <= lh <= 2.5 else None, "align": align, "colors": {}, "text": text,
-                     "chars": len(text), "ocr": {"bg": bg, "conf": conf, "engine": layout.get("engine")}})
+                     "chars": len(text), "ocr": {"bg": bg, "conf": conf, "engine": layout.get("engine"),
+                                                 "lines": [[round(v, 2) for v in _ln_rect(l)] for l in g["lines"]]}})
     # 한 줄짜리 덩어리는 줄 상자 높이(괄호·밑으로 내린 글자 포함)로 크기를 재 들쭉날쭉하다 → 본문 크기와 비슷하면 본문 크기로 맞춘다
     multi = sorted(x["size"] for x in segs if "\n" in x["text"] or x["lh"])
     if multi and not sparse:
