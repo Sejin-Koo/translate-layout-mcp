@@ -541,7 +541,9 @@ def font_archive(pl: dict) -> pymupdf.Archive:
     d = tempfile.mkdtemp(prefix="tlfont")
     for name in ("NotoSansKR-Regular.ttf", "NotoSansKR-Bold.ttf"):
         opt = subset.Options()
-        opt.layout_features = ["*"]
+        # 1.3.3(2026-12-04): "*"(모든 기능)이면 Noto Sans KR의 locl·calt 등이 숫자·라틴 글자를 대체 글리프로 바꿔, PDF에서 복사·검색하면
+        # 'GLP-1'이 'GLP-ʖ'처럼 깨졌다(화면은 정상). 한글 조합·자간에 필요한 것만 남긴다
+        opt.layout_features = ["ccmp", "ljmo", "vjmo", "tjmo", "kern", "mark"]
         opt.name_IDs = ["*"]
         opt.notdef_outline = True
         f = subset.load_font(os.path.join(FONT_DIR, name), opt)
