@@ -307,6 +307,8 @@ def _apply_style(kind, rp, style, target_ko):
             # rPr 자식 순서: ln, fill, effect ... latin, ea — fill은 앞쪽에
             rp.insert(0, sf)
         if target_ko:
+            rp.set("lang", "ko-KR")  # en-US면 PowerPoint가 한글을 글자 단위로 끊음
+            rp.set("altLang", "en-US")
             ea = rp.find(f"{{{A}}}ea")
             if ea is None:
                 ea = etree.SubElement(rp, f"{{{A}}}ea")

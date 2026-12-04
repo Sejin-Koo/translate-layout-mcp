@@ -127,6 +127,10 @@ def to_pptx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150) -> b
                         ea = rpr.makeelement(qn("a:ea"), {})
                         rpr.append(ea)
                     ea.set("typeface", FONT)
+                    if target_lang.lower().startswith("ko"):
+                        # 글 조각 언어가 en-US(기본)면 PowerPoint가 한글을 글자 단위로 끊는다(2026-11-13 실측)
+                        rpr.set("lang", "ko-KR")
+                        rpr.set("altLang", "en-US")
                     if sup or sub:
                         rpr.set("baseline", "30000" if sup else "-25000")
     out = io.BytesIO()
