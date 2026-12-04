@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import hmac
 import json
@@ -30,11 +31,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.1.0"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.2.0"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
 TTL = store.TTL
+CALLER = contextvars.ContextVar("caller", default="")
+IMAGE_EXT = re.compile(r"\.(png|jpe?g|tiff?|bmp|webp|gif)$", re.I)
 _HOST = {"v": os.environ.get("PUBLIC_HOST", "translate-layout-mcp.vercel.app")}
 PART = 4_000_000          # 한 번에 올리고 받는 크기(Vercel 요청·응답 4.5MB 상한 아래)
 MAX_FILE = 60_000_000
@@ -47,10 +50,12 @@ INSTRUCTIONS = (
     "PDF는 PDF·Word·PPT로, Word·PPT·Excel·한글(HWPX)·HTML 원본은 같은 형식으로, 메일(.eml·.msg)은 .eml로 만듭니다. "
     "덩어리의 <c1>·<c2>는 원문에서 서식(색·링크·글꼴 등)이 다른 부분이라 같은 뜻의 낱말에 그대로 둘러 둡니다. "
     "덩어리 글의 <b>·<i>·<sup>·<sub>·<c1> 같은 태그는 같은 뜻의 낱말에 그대로 둘러 두고, 숫자·기호·인용 번호·약어는 바꾸지 않습니다. "
-    "글자 정보가 없는 스캔 쪽은 아직 다루지 않습니다(doc_open 결과의 scanned_pages)."
+    "글자 정보가 없는 스캔 쪽·그림 파일(JPG·PNG)과 PDF 그림 속 글자는 웹 읽기 서버의 글자 인식으로 꺼냅니다(덩어리 종류 '인식' — 숫자·이름 대조 필요). "
+    "번역하지 않고 doc_build를 부르면 스캔본을 고칠 수 있는 Word·PPT(그리고 글자 찾기가 되는 PDF)로 바꿔 줍니다."
 )
 
-KIND_NOTE = {"body": "본문", "heading": "제목", "table": "표 칸", "figure_text": "그림 위 글", "header_footer": "머리말·꼬리말", "notes": "슬라이드 노트"}
+KIND_NOTE = {"body": "본문", "heading": "제목", "table": "표 칸", "figure_text": "그림 속 글(인식)", "scan_text": "스캔 글(인식)",
+             "header_footer": "머리말·꼬리말", "notes": "슬라이드 노트"}
 
 TOOLS = [
     {
@@ -60,7 +65,7 @@ TOOLS = [
             "curl -sS -T 파일 \"put_url\". 4MB가 넘으면 split -b 4000000 으로 나눠 조각마다 put_url에 &part=0,1,2… 를 붙여 차례로 올린다. "
             "다 올린 뒤 doc_open(upload_id)를 부른다. 공개 주소가 있는 파일은 이 단계 없이 doc_open(source_url)로 바로 연다."),
         "inputSchema": {"type": "object", "required": ["filename"], "properties": {
-            "filename": {"type": "string", "description": "파일 이름(확장자로 형식을 판단: pdf·docx·pptx·xlsx·hwpx·eml·msg·html)"},
+            "filename": {"type": "string", "description": "파일 이름(확장자로 형식을 판단: pdf·docx·pptx·xlsx·hwpx·eml·msg·html, 그림 png·jpg·tif)"},
             "size_bytes": {"type": "integer", "description": "파일 크기(알면 — 나눠 올릴 조각 수를 알려 줌)"}}},
     },
     {
@@ -73,7 +78,12 @@ TOOLS = [
             "upload_id": {"type": "string"},
             "source_url": {"type": "string"},
             "content_base64": {"type": "string"},
-            "target_lang": {"type": "string", "description": "번역할 언어(기본 ko). 한국어면 낱말이 줄 끝에서 쪼개지지 않게 넣는다"}}},
+            "target_lang": {"type": "string", "description": "번역할 언어(기본 ko). 한국어면 낱말이 줄 끝에서 쪼개지지 않게 넣는다"},
+            "ocr_engine": {"type": "string", "enum": ["prefer_google", "auto", "tesseract", "google"],
+                           "description": "글자 없는 스캔 쪽·그림 파일의 글자 인식 엔진. prefer_google(기본): 이번 달 구글 무료분(1,000쪽) 안이면 구글, 넘으면 무료 인식 — 번역은 숫자·한글 띄어쓰기 오류가 결과에 그대로 남아 무료 인식만으로는 부족함. auto: 무료 인식 후 신뢰도 낮은 쪽만 구글. tesseract: 무료만. google: 무료분을 넘어도 구글(유료)"},
+            "figures": {"type": "boolean", "description": "PDF 안 그림(도식·차트)의 글자도 인식해 번역할지(기본 true)"},
+            "figure_engine": {"type": "string", "enum": ["prefer_google", "auto", "tesseract", "google"],
+                              "description": "그림 속 글자 인식 엔진(기본 prefer_google — 이번 달 구글 무료분 안이면 구글)"}}},
     },
     {
         "name": "doc_segments",
@@ -199,9 +209,17 @@ def _fetch(url: str) -> tuple[bytes, str]:
     return data, ctype
 
 
+def _is_image(filename: str, data: bytes) -> bool:
+    h = data[:12]
+    return bool(IMAGE_EXT.search(filename or "")) or h[:8] == b"\x89PNG\r\n\x1a\n" or h[:3] == b"\xff\xd8\xff" or \
+        h[:4] in (b"II*\x00", b"MM\x00*") or (h[:4] == b"RIFF" and h[8:12] == b"WEBP")
+
+
 def _kind(filename: str, data: bytes) -> str:
     if data[:5] == b"%PDF-" or filename.lower().endswith(".pdf"):
         return "pdf"
+    if _is_image(filename, data):
+        return "image"
     if re.search(r"\.(hwp|doc|xls|ppt)$", filename.lower()):
         raise ValueError("옛 형식(HWP·DOC·XLS·PPT)은 아직 열지 못합니다 — 한글·Office에서 HWPX·DOCX·XLSX·PPTX로 다시 저장해 올리세요")
     if hwpx.is_hwpx(filename, data):
@@ -216,9 +234,9 @@ def _kind(filename: str, data: bytes) -> str:
 OUT_FMT = {"msg": "eml"}  # Outlook 메일은 .eml로 돌려줌(Outlook에서 그대로 열림)
 
 
-def _extract(kind, data):
+def _extract(kind, data, ocr=None):
     if kind == "pdf":
-        return pdfx.extract(data)
+        return pdfx.extract(data, ocr=ocr)
     if kind == "hwpx":
         return hwpx.extract(data)
     if kind in ("eml", "msg", "html"):
@@ -275,15 +293,27 @@ def t_open(a):
     else:
         raise ValueError("upload_id·source_url·content_base64 중 하나가 필요합니다")
     kind = _kind(name, data)
+    from_image = False
+    if kind == "image":  # 그림(스캔 JPG·PNG 등)은 한 쪽짜리 PDF로 바꿔 스캔 쪽처럼 다룬다
+        import pymupdf
+        im = pymupdf.open(stream=data, filetype=(IMAGE_EXT.search(name).group(1).lower() if IMAGE_EXT.search(name) else None))
+        data = im.convert_to_pdf()
+        kind, from_image = "pdf", True
+        name = IMAGE_EXT.sub(".pdf", name) if IMAGE_EXT.search(name) else (name or "image") + ".pdf"
     t0 = time.time()
-    ex = _extract(kind, data)
+    ocr = None
+    if kind == "pdf":
+        fig = a.get("figures", True) is not False
+        ocr = {"scan": a.get("ocr_engine") or "prefer_google", "figures": (a.get("figure_engine") or "prefer_google") if fig else None,
+               "caller": CALLER.get(), "max_pages": 60}
+    ex = _extract(kind, data, ocr)
     segs = ex["segments"]
     doc_id = "d" + secrets.token_hex(8)
     src_n = store.put_bytes(f"src:{doc_id}", data)
     seg_n = store.put_bytes(f"seg:{doc_id}", json.dumps(segs, ensure_ascii=False).encode())
     todo = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
     m = {"name": name, "kind": kind, "lang": lang, "pages": len(ex.get("pages") or []), "src_n": src_n, "seg_n": seg_n,
-         "t": int(time.time()), "bytes": len(data)}
+         "t": int(time.time()), "bytes": len(data), "from_image": from_image}
     store.put_json(f"doc:{doc_id}:meta", m)
     store.incr(f"use:{_month()}:docs")
     if m["pages"]:
@@ -297,9 +327,37 @@ def t_open(a):
             "by_kind": kinds, "header_footer_segments": len(hf),
             "not_text": len([s for s in segs if not s["translate"]]),
             "scanned_pages": ex.get("scanned_pages") or [],
+            "ocr": _ocr_summary(ex),
             "seconds": round(time.time() - t0, 1),
             "next": "doc_segments(doc_id)로 덩어리를 받아 번역한 뒤 doc_put으로 넣으세요",
-            "note": ("글자 정보가 없는 쪽(스캔)은 아직 번역하지 못합니다 — 그 쪽은 원본 그대로 남습니다" if ex.get("scanned_pages") else None)}
+            "note": _open_note(ex, from_image)}
+
+
+def _ocr_summary(ex):
+    info = ex.get("ocr") or []
+    if not info and not ex.get("ocr_not_done_pages"):
+        return None
+    eng = {}
+    for i in info:
+        if i.get("engine"):
+            k = ("스캔 쪽" if i.get("kind") == "scan_text" else "그림") + "·" + ("구글" if i["engine"] == "google" else "무료")
+            eng[k] = eng.get(k, 0) + 1
+    return {"recognized": eng, "segments": sum(i.get("segments") or 0 for i in info),
+            "errors": [i for i in info if i.get("error")][:5] or None,
+            "not_done_pages": ex.get("ocr_not_done_pages") or None,
+            "figures_found": ex.get("figures")}
+
+
+def _open_note(ex, from_image):
+    notes = []
+    if from_image:
+        notes.append("그림 파일을 한 쪽 PDF로 바꿔 글자 인식했습니다. 결과는 pdf·docx·pptx로 만듭니다")
+    if ex.get("scanned_pages") or ex.get("ocr"):
+        notes.append("스캔 쪽·그림 속 글자는 글자 인식(OCR) 결과라 숫자·이름이 틀릴 수 있습니다 — 덩어리 종류 '인식 글'은 원문 그림과 대조가 필요합니다. "
+                     "번역하지 않고 doc_build를 부르면 인식 글을 고칠 수 있는 Word·PPT(그리고 글자 찾기가 되는 PDF)로 바꿔 줍니다")
+    if ex.get("ocr_not_done_pages"):
+        notes.append(f"한 번에 60쪽(그림)까지 인식합니다 — 인식하지 못한 쪽: {ex['ocr_not_done_pages'][:20]}")
+    return " / ".join(notes) or None
 
 
 def t_segments(a):
@@ -433,6 +491,12 @@ def t_build(a):
                    "tag_problems": tags[:20], "seconds": round(time.time() - t0, 1)})
     if kind == "pdf":
         report["not_translated_kinds"] = "머리말·꼬리말은 doc_segments(include_header_footer=true)로 받아 넣은 것만 바뀝니다"
+        ocr_n = sum(1 for s in segs if s.get("ocr"))
+        if ocr_n:
+            report["ocr_segments"] = ocr_n
+            if not tr:
+                report["mode"] = ("번역 없이 변환 — PDF는 그림 그대로 두고 보이지 않는 글자 층을 넣어 찾기·복사가 되게, "
+                                  "Word·PPT는 인식 글을 고칠 수 있는 글상자로 넣었습니다(인식 오류는 원문 그림과 대조해 고치세요)")
     _touch(doc_id, m)
     store.incr(f"use:{_month()}:builds")
     return {"files": files, "check": report, "link_expires_min": 60}
@@ -578,6 +642,8 @@ async def app(scope, receive, send):
     gk = (q.get("k") or [None])[0]
     allowed = not GATE_KEYS or (gk in GATE_KEYS)
     print(f"[gate] mode={GATE_MODE} caller={_label(gk)} allowed={allowed}", flush=True)
+    rc = re.sub(r"[^A-Za-z0-9._@-]", "", headers.get("x-relay-caller", ""))[:48]
+    CALLER.set(rc if (_label(gk) == "relay" and rc) else _label(gk))
     if not allowed and GATE_MODE == "enforce":
         await _send(send, 401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "unauthorized"}})
         return

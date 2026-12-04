@@ -46,7 +46,7 @@ def _layout(data: bytes, segs, tr, target_lang, dpi):
     doc = pdfx.open_doc(data)
     pl = pdfx.plan(doc, segs, tr, target_lang, all_text=True)
     pdfx.measure(doc, pl)
-    bgs = pdfx.page_backgrounds(data, dpi=dpi)
+    bgs = pdfx.page_backgrounds(data, dpi=dpi, segs=segs)
     pages = []
     for pno, page in enumerate(doc):
         m = page.rotation_matrix

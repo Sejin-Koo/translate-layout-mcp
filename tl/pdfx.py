@@ -16,6 +16,11 @@ CJK = re.compile(r"[가-힣぀-ヿ一-鿿]")
 ONLY_REF = re.compile(r"^\s*(https?://\S+|www\.\S+|\S+@\S+\.\S+|doi:\s*\S+|10\.\d{4,}/\S+)\s*$", re.I)
 
 
+def _rgb(h: str) -> tuple:
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
 def _hex(c: int) -> str:
     return "#%06X" % (c & 0xFFFFFF)
 
@@ -220,10 +225,14 @@ def _table_clusters(lines) -> list[list[dict]]:
     return clusters
 
 
-def extract(data: bytes) -> dict:
-    """쪽마다 글 덩어리를 꺼낸다. 덩어리 = PyMuPDF 글 블록(대개 문단·제목·캡션 하나), 표는 칸 하나."""
+def extract(data: bytes, ocr: dict | None = None) -> dict:
+    """쪽마다 글 덩어리를 꺼낸다. 덩어리 = PyMuPDF 글 블록(대개 문단·제목·캡션 하나), 표는 칸 하나.
+
+    ocr(선택): {"scan": 엔진, "figures": 엔진 | None, "caller": 호출자, "max_pages": N} — 글자 없는 쪽과 그림 속 글자를
+    웹 읽기 서버의 글자 인식으로 꺼내 덩어리에 더한다(tl/ocrx.py)."""
     doc = open_doc(data)
     segs, pages, scanned = [], [], []
+    fig_jobs = []
     for pno, page in enumerate(doc):
         d = page.get_text("dict")
         pr = page.rect
@@ -235,6 +244,12 @@ def extract(data: bytes) -> dict:
         all_lines = [l for b in blocks for l in b["lines"] if any(sp["text"].strip() for sp in l["spans"])]
         if not all_lines and img_rects:
             scanned.append(pno + 1)
+        elif all_lines:
+            for r in img_rects:  # 글이 있는 쪽의 그림(도식·차트) — 쪽 넓이의 4% 이상
+                if r.get_area() > 0.04 * area:
+                    rd = r * page.rotation_matrix
+                    rd.normalize()
+                    fig_jobs.append((pno, rd))
         n = 0
         tab_blocks = [b for b in blocks if _table_like(b)]
         region: dict[int, pymupdf.Rect] = {}
@@ -275,7 +290,22 @@ def extract(data: bytes) -> dict:
         if s["kind"] == "body" and s["size"] >= 1.2 * med and s["chars"] < 400:
             s["kind"] = "heading"
     _mark_repeats(segs, len(pages))
-    return {"pages": pages, "segments": segs, "scanned_pages": scanned, "body_size": med}
+    ocr_info, ocr_left = [], []
+    if ocr:
+        from . import ocrx
+        if ocrx.configured():
+            cap = int(ocr.get("max_pages") or 60)
+            jobs = [(p - 1, None, "scan_text", False, ocr.get("scan") or "auto") for p in scanned]
+            if ocr.get("figures"):
+                jobs += [(pno, rd, "figure_text", True, ocr["figures"]) for pno, rd in fig_jobs]
+            ocr_left = [j[0] + 1 for j in jobs[cap:]]
+            more, ocr_info = ocrx.run(doc, jobs[:cap], caller=ocr.get("caller") or "")
+            segs += more
+            segs.sort(key=lambda x: (x["page"], 0 if not x.get("ocr") else 1))
+        else:
+            ocr_info = [{"error": "글자 인식 서버 설정(OCR_KEY)이 없어 스캔 쪽·그림 글자를 꺼내지 않음"}]
+    return {"pages": pages, "segments": segs, "scanned_pages": scanned, "body_size": med,
+            "ocr": ocr_info, "ocr_not_done_pages": sorted(set(ocr_left)), "figures": len(fig_jobs)}
 
 
 def _mark_repeats(segs, npages):
@@ -306,9 +336,12 @@ def _unframe(f, rot) -> pymupdf.Rect:
 def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
     """번역문이 들어갈 자리(글 방향 기준). 아래로는 바로 아래 덩어리 앞까지, 한 줄짜리 왼쪽 정렬 글과
     표 칸은 오른쪽으로 옆 덩어리(없으면 글 영역·표 끝) 앞까지 늘린다."""
+    if seg.get("ocr"):  # 인식한 글자 자리(그림 위) — 바탕색으로 덮은 칸 안에서만(조금 넓혀 글자 끝이 남지 않게)
+        r = pymupdf.Rect(seg["bbox"])
+        return pymupdf.Rect(r.x0 - 1.5, r.y0 - 1, r.x1 + 1.5, r.y1 + 1.5)
     rot = seg.get("rot", 0)
     r = _frame(seg["bbox"], rot)
-    same = [o for o in segs_on_page if o is not seg and o.get("rot", 0) == rot]
+    same = [o for o in segs_on_page if o is not seg and o.get("rot", 0) == rot and not o.get("ocr")]
     fr = [(o, _frame(o["bbox"], rot)) for o in same]
     bound = _frame(page_rect, rot)
     if seg.get("region"):
@@ -366,6 +399,10 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
                 continue
             body = to_html(t if changed else s["text"], s.get("colors", {}), keep_words and changed, s["color"])
             rows.append({"seg": s, "room": _room(s, items, page.cropbox), "html": body, "css": _css(s), "changed": changed})
+        if not all_text:  # PDF: 번역하지 않은 인식 글은 보이지 않는 글자 층으로(그림은 그대로, 찾기·복사만 되게)
+            for s in items:
+                if s.get("ocr") and not (s["id"] in tr and _norm(tr[s["id"]]) != _norm(s["text"])):
+                    rows.append({"seg": s, "room": pymupdf.Rect(s["bbox"]), "html": "", "css": "", "changed": False, "hidden": True})
         out[pno] = rows
     return out
 
@@ -402,7 +439,9 @@ def font_archive(pl: dict) -> pymupdf.Archive:
         sub.populate(text="".join(chars))
         sub.subset(f)
         subset.save_font(f, os.path.join(d, name), opt)
-    return pymupdf.Archive(d)
+    arch = pymupdf.Archive(d)
+    arch.tl_dir = d
+    return arch
 
 
 def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = "ko") -> tuple[bytes, dict]:
@@ -415,15 +454,28 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
         rows = pl.get(pno) or []
         if not rows:
             continue
-        rects = [pymupdf.Rect(r["seg"]["bbox"]) + (0.3, 0.3, -0.3, -0.3) for r in rows]
-        for rc in rects:
-            page.add_redact_annot(rc, fill=False)
-        for ln in list(page.get_links()):
-            if any(pymupdf.Rect(ln["from"]).intersects(rc) for rc in rects):
-                page.delete_link(ln)
-        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-                              text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        rects = [pymupdf.Rect(r["seg"]["bbox"]) + (0.3, 0.3, -0.3, -0.3) for r in rows if not r["seg"].get("ocr")]
+        if rects:
+            for rc in rects:
+                page.add_redact_annot(rc, fill=False)
+            for ln in list(page.get_links()):
+                if any(pymupdf.Rect(ln["from"]).intersects(rc) for rc in rects):
+                    page.delete_link(ln)
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                                  text=pymupdf.PDF_REDACT_TEXT_REMOVE)
         for r in rows:
+            s = r["seg"]
+            if r.get("hidden"):  # 번역 안 한 인식 글: 보이지 않는 글자 층
+                try:
+                    page.insert_textbox(r["room"], plain(s["text"]), fontsize=max(3, s["size"] * 0.8),
+                                        fontname="tlh", fontfile=os.path.join(arch.tl_dir, "NotoSansKR-Regular.ttf"),
+                                        render_mode=3, rotate=page.rotation and (360 - page.rotation) % 360 or 0)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            if s.get("ocr"):  # 그림 위 글자: 바탕색으로 덮고 그 위에 쓴다
+                rc = (pymupdf.Rect(s["bbox"]) + (-1.2, -0.8, 1.2, 1.2)) & page.cropbox
+                page.draw_rect(rc, color=None, fill=_rgb(s["ocr"]["bg"]), overlay=True)
             spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch, scale_low=0.5,
                                                rotate=r["seg"].get("rot", 0))
             report["placed"] += 1
@@ -436,15 +488,23 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
     return doc.tobytes(garbage=4, deflate=True), report
 
 
-def page_backgrounds(data: bytes, dpi: int = 150) -> list[bytes]:
-    """쪽마다 글자를 모두 지운 그림(선·도형·사진은 남김) — Word·PPT 배경용."""
+def page_backgrounds(data: bytes, dpi: int = 150, segs: list[dict] | None = None) -> list[bytes]:
+    """쪽마다 글자를 모두 지운 그림(선·도형·사진은 남김) — Word·PPT 바탕용. 인식한 글자 자리(스캔·그림)는 바탕색으로 덮는다."""
     doc = open_doc(data)
+    covers: dict[int, list] = {}
+    for s in segs or []:
+        if s.get("ocr"):
+            covers.setdefault(s["page"] - 1, []).append(s)
     out = []
-    for page in doc:
-        for b in page.get_text("dict")["blocks"]:
-            if b.get("type") == 0:
-                page.add_redact_annot(pymupdf.Rect(b["bbox"]), fill=False)
-        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-                              text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    for pno, page in enumerate(doc):
+        if any(b.get("type") == 0 for b in page.get_text("dict")["blocks"]):
+            for b in page.get_text("dict")["blocks"]:
+                if b.get("type") == 0:
+                    page.add_redact_annot(pymupdf.Rect(b["bbox"]), fill=False)
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                                  text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        for s in covers.get(pno, []):
+            rc = (pymupdf.Rect(s["bbox"]) + (-1.2, -0.8, 1.2, 1.2)) & page.cropbox
+            page.draw_rect(rc, color=None, fill=_rgb(s["ocr"]["bg"]), overlay=True)
         out.append(page.get_pixmap(dpi=dpi).tobytes("png"))
     return out
