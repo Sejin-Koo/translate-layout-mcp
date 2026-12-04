@@ -154,11 +154,17 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
     }
 
 
-def _table_like(b) -> bool:
+def _table_like(b, page_rect=None) -> bool:
     """한 블록에 읽는 방향 범위가 서로 겹치지 않는 줄이 섞여 있으면(표의 여러 칸이 한 블록으로 묶임) 표로 본다."""
     ls = [l for l in b["lines"] if any(sp["text"].strip() for sp in l["spans"])]
     if len(ls) < 2:
         return False
+    if page_rect is not None:  # 쪽 위·아래 여백의 머리말·꼬리말('저자 … DOI', '학술지 … 쪽 … 주소')은 표가 아니다
+        bb = pymupdf.Rect(b["bbox"])
+        cy = (bb.y0 + bb.y1) / 2
+        if cy < page_rect.y0 + 0.07 * page_rect.height or cy > page_rect.y1 - 0.07 * page_rect.height:
+            if bb.height < 0.05 * page_rect.height:
+                return False
     fr = [(_frame(l["bbox"], _line_rot(l)), max(sp["size"] for sp in l["spans"])) for l in ls]
     for i in range(len(fr)):
         for j in range(i + 1, len(fr)):
@@ -251,22 +257,31 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
                     rd.normalize()
                     fig_jobs.append((pno, rd))
         n = 0
-        tab_blocks = [b for b in blocks if _table_like(b)]
-        region: dict[int, pymupdf.Rect] = {}
+        tab_blocks = [b for b in blocks if _table_like(b, page.cropbox)]
+        # 표 영역: 서로 붙은 표 블록끼리 묶은 사각형(쪽 전체를 하나로 합치지 않는다 — 머리말·꼬리말이 끼면 쪽 전체가 표가 됨)
+        regions: list[list] = []  # [rot, Rect, [blocks]]
         for b in tab_blocks:
             rot = Counter(_line_rot(l) for l in b["lines"]).most_common(1)[0][0]
-            region[rot] = region.get(rot, pymupdf.Rect()) | pymupdf.Rect(b["bbox"])
+            bb = pymupdf.Rect(b["bbox"])
+            hit = next((g for g in regions if g[0] == rot and (g[1] + (-24, -24, 24, 24)).intersects(bb)), None)
+            if hit:
+                hit[1] |= bb
+                hit[2].append(b)
+            else:
+                regions.append([rot, pymupdf.Rect(bb), [b]])
         # 표 영역 안에 있는 다른 블록(한 칸의 줄만 든 블록)도 같은 표로 묶는다
         for b in blocks:
             if b in tab_blocks or not b.get("lines"):
                 continue
             rot = Counter(_line_rot(l) for l in b["lines"]).most_common(1)[0][0]
-            reg = region.get(rot)
             bb = pymupdf.Rect(b["bbox"])
-            if reg is not None and bb.get_area() > 0 and (bb & reg).get_area() > 0.6 * bb.get_area():
-                tab_blocks.append(b)
-        for rot, reg in region.items():
-            pool = [l for b in tab_blocks for l in b["lines"] if _line_rot(l) == rot]
+            for g in regions:
+                if g[0] == rot and bb.get_area() > 0 and (bb & g[1]).get_area() > 0.6 * bb.get_area():
+                    g[2].append(b)
+                    tab_blocks.append(b)
+                    break
+        for rot, reg, gblocks in regions:
+            pool = [l for b in gblocks for l in b["lines"] if _line_rot(l) == rot]
             for cl in _table_clusters(pool):
                 seg = _make_seg(cl, f"p{pno + 1}-{n + 1}", pno, "table", img_rects)
                 if seg:
@@ -478,7 +493,7 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
                     fs *= 0.8
                 continue
             if s.get("ocr"):  # 그림 위 글자: 바탕색으로 덮고 그 위에 쓴다
-                rc = (pymupdf.Rect(s["bbox"]) + (-1.2, -0.8, 1.2, 1.2)) & page.cropbox
+                rc = (pymupdf.Rect(s["bbox"]) + (-0.6, -0.5, 0.6, 0.6)) & page.cropbox  # 둘레 선을 덮지 않게 조금만 넓힘
                 page.draw_rect(rc, color=None, fill=_rgb(s["ocr"]["bg"]), overlay=True)
             spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch, scale_low=0.5,
                                                rotate=r["seg"].get("rot", 0))
@@ -508,7 +523,7 @@ def page_backgrounds(data: bytes, dpi: int = 150, segs: list[dict] | None = None
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                                   text=pymupdf.PDF_REDACT_TEXT_REMOVE)
         for s in covers.get(pno, []):
-            rc = (pymupdf.Rect(s["bbox"]) + (-1.2, -0.8, 1.2, 1.2)) & page.cropbox
+            rc = (pymupdf.Rect(s["bbox"]) + (-0.6, -0.5, 0.6, 0.6)) & page.cropbox
             page.draw_rect(rc, color=None, fill=_rgb(s["ocr"]["bg"]), overlay=True)
         out.append(page.get_pixmap(dpi=dpi).tobytes("png"))
     return out

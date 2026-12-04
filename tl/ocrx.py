@@ -181,6 +181,12 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
         for x in segs:
             if not x["lh"] and 0.75 * body <= x["size"] <= 1.35 * body:
                 x["size"] = body
+    elif sparse and segs:  # 그림 안 글자도 상자마다 크기가 들쭉날쭉해지지 않게 — 그림의 대표 크기에 가까우면 맞춘다
+        sizes = sorted(x["size"] for x in segs)
+        body = sizes[len(sizes) // 2]
+        for x in segs:
+            if 0.7 * body <= x["size"] <= 1.4 * body:
+                x["size"] = body
     return segs
 
 
