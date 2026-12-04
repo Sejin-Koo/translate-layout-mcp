@@ -120,8 +120,151 @@ def _split_columns(lines):
     return out
 
 
-def _group(lines, sparse):
-    """줄 → 덩어리: 같은 문단 번호이고 위아래로 붙어 있으며 가로로 겹치는 줄끼리."""
+# ---- 글 방향(1.4.0, 2026-12-04): 구글 인식이 준 줄 방향 rot(0·90·180·270)대로 '가로쓰기 좌표'로 돌려 묶고, 다시 그림 좌표로 되돌린다
+# (pdfx._frame/_unframe과 같은 변환 — 읽는 방향 = x, 줄이 쌓이는 방향 = y). 그 전에는 쪽 안에서 90° 돌린 표의 세로 글을 가로 상자로 다뤄
+# 번역문이 들어가지 못하고, 지운 자리만 남아 표가 통째로 비었다(스캔 표 시험).
+def _fbox(b, rot):
+    x0, y0, x1, y1 = b["x0"], b["y0"], b["x1"], b["y1"]
+    if rot == 90:
+        return {"x0": -y1, "y0": x0, "x1": -y0, "y1": x1}
+    if rot == 270:
+        return {"x0": y0, "y0": -x1, "x1": y1, "y1": -x0}
+    if rot == 180:
+        return {"x0": -x1, "y0": -y1, "x1": -x0, "y1": -y0}
+    return {"x0": x0, "y0": y0, "x1": x1, "y1": y1}
+
+
+def _ubox(f, rot):
+    X0, Y0, X1, Y1 = f["x0"], f["y0"], f["x1"], f["y1"]
+    if rot == 90:
+        return {"x0": Y0, "y0": -X1, "x1": Y1, "y1": -X0}
+    if rot == 270:
+        return {"x0": -Y1, "y0": X0, "x1": -Y0, "y1": X1}
+    if rot == 180:
+        return {"x0": -X1, "y0": -Y1, "x1": -X0, "y1": -Y0}
+    return {"x0": X0, "y0": Y0, "x1": X1, "y1": Y1}
+
+
+def _to_frame(l, rot):
+    o = dict(l)
+    o["bbox"] = _fbox(l["bbox"], rot)
+    o["words"] = [dict(w, bbox=_fbox(w["bbox"], rot)) for w in (l.get("words") or []) if w.get("bbox")]
+    return o
+
+
+def _outlier(gaps, k, lh=0.0):
+    """줄 안 k번째 낱말 사이가 다른 사이들보다 확연히 넓은가(나머지 중앙값의 2배 초과). 사이가 하나뿐이면 참.
+    구글은 쉼표·괄호와 한국어 조사('원저자|와')를 따로 낱말로 떼어 사이가 0~5화소인 것이 많아, 그런 사이(줄 높이의 15% 미만)는
+    중앙값에서 뺀다 — 빼지 않으면 보통 띄어쓰기가 '벌어진 틈'으로 잡혀 본문 줄이 잘렸다(1.4.0)."""
+    rest = sorted(g for i, g in enumerate(gaps) if i != k and g >= 0.15 * lh)
+    return not rest or gaps[k] > 2.0 * max(1.0, rest[len(rest) // 2])
+
+
+def _crossed(pool, pws, l, bx0, bx1) -> bool:
+    """[bx0, bx1] 사이(자르려는 틈)를 바로 위아래 줄(줄 높이 2.5배 안)의 낱말이 가로지르는가 — 본문(양쪽 맞춤·제목)에서는
+    이웃 줄의 낱말이 그 틈을 덮고, 표의 열 사이는 위아래로 비어 있다(1.4.0: 본문 줄이 둘로 잘리던 것을 막음)."""
+    b = l["bbox"]
+    lh = b["y1"] - b["y0"]
+    yc = (b["y0"] + b["y1"]) / 2
+    e = 0.1 * lh
+    for o, wl in zip(pool, pws):
+        if o is l:
+            continue
+        ob = o["bbox"]
+        if abs((ob["y0"] + ob["y1"]) / 2 - yc) > 2.5 * lh or ob["x1"] <= bx0 or ob["x0"] >= bx1:
+            continue
+        # 표 제목처럼 이 줄보다 훨씬 넓게 뻗은 줄은 이웃 줄로 보지 않는다(같은 글 묶음의 이웃 줄은 가로 범위가 엇비슷하다)
+        if min(ob["x1"], b["x1"]) - max(ob["x0"], b["x0"]) < 0.5 * (ob["x1"] - ob["x0"]):
+            continue
+        # 오른쪽 열 시작과 거의 같은 곳(줄 높이 절반 안)에서 시작하는 낱말은 같은 열의 시작이라 가로지름이 아니다
+        if any(w["bbox"]["x0"] < bx1 - 0.5 * lh and w["bbox"]["x1"] > bx0 + e for w in wl):
+            return True
+    return False
+
+
+def _split_gutters(lines, support=None):
+    """표 열 경계(1.4.0): 한 줄 안의 낱말 사이가 벌어진 곳이 다른 줄들의 '열 시작'과 같은 x에 있으면 열 경계로 보고 자른다.
+    열 시작 = 줄 안에서 앞 낱말과 글자 높이의 0.8배 넘게 떨어진 낱말, 또는 같은 높이의 왼쪽에 다른 줄이 있는 줄의 첫 낱말
+    (표의 둘째 열부터는 왼쪽 칸이 있고, 본문 줄의 첫 낱말은 왼쪽이 비어 있다). 그 전에는 좁은 열 사이(글자 높이 이하)를
+    한 줄로 읽어 '1차 결과+참고문헌'처럼 이웃 칸이 한 덩어리가 됐다."""
+    if len(lines) < 4:
+        return lines
+    hs = sorted(w["bbox"]["y1"] - w["bbox"]["y0"] for l in lines for w in (l.get("words") or []) if w.get("bbox"))
+    if not hs:
+        return lines
+    h = hs[len(hs) // 2] or 1
+    ws = [sorted((w for w in (l.get("words") or []) if w.get("bbox")), key=lambda w: w["bbox"]["x0"]) for l in lines]
+    # 열 시작은 숫자뿐인 줄(표의 N·금액 칸 — 번역 대상이 아니라 lines에는 없음)까지 넣어서 찾는다(support)
+    pool = list(lines) + [l for l in (support or []) if all(l is not x for x in lines)]
+    pws = [sorted((w for w in (l.get("words") or []) if w.get("bbox")), key=lambda w: w["bbox"]["x0"]) for l in pool]
+    starts = []  # (x, y 가운데, 줄 번호)
+    for i, (l, wl) in enumerate(zip(pool, pws)):
+        if not wl:
+            continue
+        b = l["bbox"]
+        left = any(j != i and min(b["y1"], o["bbox"]["y1"]) - max(b["y0"], o["bbox"]["y0"]) > 0.5 * (b["y1"] - b["y0"])
+                   and o["bbox"]["x1"] < wl[0]["bbox"]["x0"] for j, o in enumerate(pool))
+        if left:
+            starts.append((wl[0]["bbox"]["x0"], (b["y0"] + b["y1"]) / 2, i))
+        gl = [wl[k]["bbox"]["x0"] - wl[k - 1]["bbox"]["x1"] for k in range(1, len(wl))]
+        for k in range(1, len(wl)):
+            if gl[k - 1] > 0.8 * h and _outlier(gl, k - 1, b["y1"] - b["y0"]):
+                starts.append((wl[k]["bbox"]["x0"], (b["y0"] + b["y1"]) / 2, i))
+    out = []
+    for i, (l, wl) in enumerate(zip(lines, ws)):
+        if len(wl) < 2:
+            out.append(l)
+            continue
+        yc = (l["bbox"]["y0"] + l["bbox"]["y1"]) / 2
+        gl = [wl[k]["bbox"]["x0"] - wl[k - 1]["bbox"]["x1"] for k in range(1, len(wl))]
+        chunks, cur = [], [wl[0]]
+        for k in range(1, len(wl)):
+            x = wl[k]["bbox"]["x0"]
+            gap = gl[k - 1]
+            if gap <= 0.4 * h or not _outlier(gl, k - 1, l["bbox"]["y1"] - l["bbox"]["y0"]):  # 양쪽 맞춤 본문처럼 낱말 사이가 고르게 넓은 줄은 자르지 않는다
+                cur.append(wl[k])
+                continue
+            sup = {j for (sx, sy, j) in starts if j != i and abs(sx - x) <= 0.6 * h and abs(sy - yc) <= 30 * h}
+            if len(sup) >= 2 and not _crossed(pool, pws, l, wl[k - 1]["bbox"]["x1"], x):
+                chunks.append(cur)
+                cur = []
+            cur.append(wl[k])
+        chunks.append(cur)
+        if len(chunks) == 1:
+            out.append(l)
+            continue
+        for ci, c in enumerate(chunks):
+            bb = {"x0": min(w["bbox"]["x0"] for w in c), "y0": min(w["bbox"]["y0"] for w in c),
+                  "x1": max(w["bbox"]["x1"] for w in c), "y1": max(w["bbox"]["y1"] for w in c)}
+            out.append(dict(l, bbox=bb, words=c, para=f"{l.get('para')}.g{ci}",
+                            text="".join(w["text"] + (" " if w.get("sp", True) else "") for w in c).strip(),
+                            conf=round(statistics.mean(w.get("conf") or 0 for w in c))))
+    return out
+
+
+def _cont(upl, lowl) -> bool:
+    """아랫줄이 윗줄에 이어지는 줄로 보이는가 — 칸 안에서 줄이 바뀌면 윗줄이 대개 더 길다. 윗줄이 아랫줄 폭의 절반도 안 되면
+    ('편집' 아래 'Bettina Platt,', 제목 아래 본문) 항목 이름·제목으로 보고 잇지 않는다. 다만 아랫줄 첫 낱말이 길어 윗줄에
+    들어갈 수 없었던 경우('GLP-1R (selective);' 아래 'circumventricular-organ-mediated …')는 이어지는 줄이다."""
+    up, low = upl["bbox"], lowl["bbox"]
+    uw, lw = up["x1"] - up["x0"], low["x1"] - low["x0"]
+    if uw >= 0.5 * lw:
+        return True
+    ws = sorted((w for w in (lowl.get("words") or []) if w.get("bbox")), key=lambda w: w["bbox"]["x0"])
+    if not ws:
+        return False
+    fw = ws[0]["bbox"]["x1"] - ws[0]["bbox"]["x0"]
+    for a, b in zip(ws, ws[1:]):  # 붙어 있는 조각(하이픈·괄호로 갈린 낱말)은 한 낱말로
+        if b["bbox"]["x0"] - a["bbox"]["x1"] > 0.15 * (low["y1"] - low["y0"]):
+            break
+        fw = b["bbox"]["x1"] - ws[0]["bbox"]["x0"]
+    return uw + 0.3 * (up["y1"] - up["y0"]) + fw > 0.97 * lw
+
+
+def _group(lines, sparse, wf=None):
+    """줄 → 덩어리: 같은 문단 번호이고 위아래로 붙어 있으며 가로로 겹치는 줄끼리.
+    1.4.0: 표 칸처럼 좁은 줄은 문단 번호가 달라도 바로 아래에 왼쪽을 맞춰 붙어 있으면(줄 사이 글자 높이의 0.75배 미만) 같은 칸으로 묶는다
+    — 구글은 칸 안의 두 줄('MOST-ABLE (경구' / '세마글루타이드)')을 다른 문단으로 주는 일이 많다."""
     out = []
     for l in lines:
         b = l["bbox"]
@@ -135,12 +278,42 @@ def _group(lines, sparse):
             if g["para"] == l.get("para") and ov > 0 and -0.3 * h < gap < (0.9 if sparse else 1.2) * h:
                 hit = g
                 break
+            narrow = wf and max(gb[2] - gb[0], b["x1"] - b["x0"]) < 0.4 * wf
+            if (not sparse and narrow and ov > 0 and abs(b["x0"] - last["x0"]) < 0.6 * h
+                    and -0.3 * h < gap < 0.75 * h and _cont(g["lines"][-1], l)):
+                hit = g
+                break
         if hit is None:
             out.append({"para": l.get("para"), "lines": [l], "box": [b["x0"], b["y0"], b["x1"], b["y1"]]})
         else:
             hit["lines"].append(l)
             gb = hit["box"]
             hit["box"] = [min(gb[0], b["x0"]), min(gb[1], b["y0"]), max(gb[2], b["x1"]), max(gb[3], b["y1"])]
+    if sparse or not wf:
+        return out
+    # 1.4.0: 표 칸의 둘째 줄이 다른 문단 번호로 먼저 처리돼 따로 남은 경우 — 위아래로 바로 붙고 왼쪽이 맞는 좁은 덩어리끼리 합친다
+    merged = True
+    while merged:
+        merged = False
+        out.sort(key=lambda g: (g["box"][1], g["box"][0]))
+        for a in out:
+            for b in out:
+                if a is b:
+                    continue
+                A, B = a["box"], b["box"]
+                h = min(l["bbox"]["y1"] - l["bbox"]["y0"] for l in a["lines"] + b["lines"])
+                gap = B[1] - A[3]
+                if (max(A[2] - A[0], B[2] - B[0]) < 0.4 * wf and min(A[2], B[2]) - max(A[0], B[0]) > 0
+                        and abs(A[0] - B[0]) < 0.6 * h and -0.3 * h < gap < 0.75 * h
+                        and _cont(max(a["lines"], key=lambda l: l["bbox"]["y1"]),
+                                  min(b["lines"], key=lambda l: l["bbox"]["y0"]))):
+                    a["lines"] += b["lines"]
+                    a["box"] = [min(A[0], B[0]), min(A[1], B[1]), max(A[2], B[2]), max(A[3], B[3])]
+                    out.remove(b)
+                    merged = True
+                    break
+            if merged:
+                break
     return out
 
 
@@ -315,27 +488,164 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
     if sparse:  # 숫자·기호뿐인 줄([13–15] 같은 인용 번호)도 도형 안 글의 일부로 함께 묶는다
         lines = _split_columns([l for l in layout.get("lines") or [] if l.get("text", "").strip() and (l.get("conf") or 0) >= 40])
         return _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n)
-    lines = _split_columns([l for l in layout.get("lines") or [] if l.get("text") and LETTER.search(l["text"]) and (l.get("conf") or 0) >= 40])
-    lines.sort(key=lambda l: (str(l.get("para")), l["bbox"]["y0"]))
+    allr = [l for l in layout.get("lines") or [] if l.get("text", "").strip() and (l.get("conf") or 0) >= 40]
+    raw = [l for l in allr if LETTER.search(l["text"])]
     segs, n = [], start_n
     der = page.derotation_matrix
+    Hh = layout.get("height") or pix.height
+    try:
+        arr = figtext.to_array(pix)
+    except Exception:  # noqa: BLE001
+        arr = None
+    for rot in sorted({int(l.get("rot") or 0) % 360 for l in raw}):
+        fl = [_to_frame(l, rot) for l in raw if int(l.get("rot") or 0) % 360 == rot]
+        sup = [_to_frame(l, rot) for l in allr if not LETTER.search(l["text"]) and int(l.get("rot") or 0) % 360 == rot]
+        fl = _split_gutters(_split_columns(_join_frags(fl)), sup)
+        fl.sort(key=lambda l: (str(l.get("para")), l["bbox"]["y0"]))
+        segs, n = _segs_rot(page, pno, layout, clip, pix, kind, fl, rot, segs, n, W, Hh, sx, sy, der, sup, arr)
+    return _norm_sizes(segs, False)
+
+
+def _frame_view(a, rot, W, Hh):
+    """쪽 그림 배열을 가로쓰기 좌표로 돌린 배열과, 가로쓰기 좌표(인식 좌표 단위) → 배열 칸 환산."""
+    kx, ky = a.shape[1] / W, a.shape[0] / Hh
+    if rot == 90:  # fx = -y, fy = x
+        return np.rot90(a, -1), (lambda X, Y: ((X + Hh) * ky, Y * kx)), (ky, kx)
+    if rot == 270:  # fx = y, fy = -x
+        return np.rot90(a, 1), (lambda X, Y: (X * ky, (Y + W) * kx)), (ky, kx)
+    if rot == 180:
+        return np.rot90(a, 2), (lambda X, Y: ((X + W) * kx, (Y + Hh) * ky)), (kx, ky)
+    return a, (lambda X, Y: (X * kx, Y * ky)), (kx, ky)
+
+
+def _free_dir(af, box, bg, busy, cap, skip=0, down=False) -> int:
+    """글 상자 오른쪽(down=True면 아래)으로 비어 있는 거리(배열 칸), cap까지. 표 칸 테두리는 연한 회색 1화소인 경우가 많아
+    바탕과의 차이 36 넘는 화소가 그 줄(열)의 1/4 이상이면 막힌 것으로 본다(낱개 잡티는 무시). 다른 글 줄(busy)도 막음.
+    skip = 글자 꼬리·번짐이라 건너뛸 칸(제 줄의 busy 여백 포함)."""
+    v = np.swapaxes(af, 0, 1) if not down else af
+    bz = busy.T if not down else busy
+    x0, y0, x1, y1 = [int(round(t)) for t in ((box[1], box[0], box[3], box[2]) if not down else box)]
+    Hf, Wf = v.shape[:2]
+    cols = slice(max(0, x0), min(Wf, x1 + 1))
+    st = y1 + 1 + int(skip)
+    ys = np.arange(min(Hf, st), min(Hf, st + int(cap)))
+    if not len(ys) or cols.start >= cols.stop:
+        return 0
+    blk = v[ys][:, cols].astype(float)
+    far = np.abs(blk - bg).sum(axis=-1) > 36
+    n = cols.stop - cols.start
+    rows = (far.sum(axis=1) >= max(2, 0.25 * n)) | bz[ys][:, cols].any(axis=1)
+    return int(skip) + (int(np.argmax(rows)) if rows.any() else len(ys))
+
+
+def _join_frags(lines):
+    """같은 줄에서 바짝 붙은 조각(글자 높이의 0.4배 이하 — 열 경계로 자를 만큼 벌어지지 않음)을 한 줄로 잇는다.
+    인식 엔진이 표 칸 끝 낱말('trial')을 따로 떼어 내면 덩어리로 묶이지 않고 겹쳐 그려졌다(1.4.0)."""
+    out = sorted(lines, key=lambda l: l["bbox"]["x0"])
+    used = [False] * len(out)
+    res = []
+    for i, a in enumerate(out):
+        if used[i]:
+            continue
+        cur = a
+        while True:
+            A = cur["bbox"]
+            hit = None
+            for j in range(i + 1, len(out)):
+                if used[j]:
+                    continue
+                B = out[j]["bbox"]
+                h = min(A["y1"] - A["y0"], B["y1"] - B["y0"])
+                if B["x0"] > A["x1"] + 0.4 * max(A["y1"] - A["y0"], B["y1"] - B["y0"]):
+                    break
+                ov = min(A["y1"], B["y1"]) - max(A["y0"], B["y0"])
+                if ov > 0.6 * h and -0.2 * h <= B["x0"] - A["x1"] <= 0.4 * h:
+                    hit = j
+                    break
+            if hit is None:
+                break
+            b = out[hit]
+            used[hit] = True
+            B = b["bbox"]
+            c = dict(cur)
+            c["text"] = cur["text"].rstrip() + " " + b["text"].lstrip()
+            c["bbox"] = {"x0": A["x0"], "y0": min(A["y0"], B["y0"]), "x1": max(A["x1"], B["x1"]), "y1": max(A["y1"], B["y1"])}
+            c["words"] = (cur.get("words") or []) + (b.get("words") or [])
+            cur = c
+        res.append(cur)
+    return res
+
+
+def _attach_numbers(groups, sup, wf=None):
+    """숫자·기호뿐인 줄(표 칸 끝줄 '2025' 등)이 덩어리 바로 아래에 왼쪽을 맞춰 붙어 있으면 그 덩어리에 넣는다 —
+    따로 남으면 지우지도 옮기지도 않아 번역문 옆에 원문 숫자가 겹쳐 남는다(1.4.0)."""
+    left = []
+    for sl in sup:
+        b = sl["bbox"]
+        best = None
+        for g in groups:
+            last = max(g["lines"], key=lambda l: l["bbox"]["y1"])
+            lb = last["bbox"]
+            h = max(b["y1"] - b["y0"], lb["y1"] - lb["y0"])  # 숫자는 꼬리가 없어 낮게 잰다 — 위 줄 높이로
+            gap = b["y0"] - lb["y1"]
+            narrow = wf and g["box"][2] - g["box"][0] < 0.4 * wf  # 표 칸은 줄 사이가 넓다
+            if -0.3 * h < gap < (1.1 if narrow else 0.75) * h and abs(b["x0"] - lb["x0"]) < 0.6 * h:
+                best = g
+                break
+        if best:
+            best["lines"].append(sl)
+            bx = best["box"]
+            best["box"] = [min(bx[0], b["x0"]), min(bx[1], b["y0"]), max(bx[2], b["x1"]), max(bx[3], b["y1"])]
+        else:
+            left.append(sl)
+    return left
+
+
+def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx, sy, der, sup=None, arr=None):
+    """가로쓰기 좌표로 돌린 줄(lines)을 덩어리로 묶어 쪽 좌표 덩어리를 만든다(rot = 그림 안 글 방향)."""
+    sparse = False
+    Wf = Hh if rot in (90, 270) else W
+    groups = _group(lines, sparse, Wf)
+    rest = _attach_numbers(groups, sup or [], Wf)
+    # 1.4.0: 좁은 덩어리(표 칸)는 오른쪽·아래로 비어 있는 만큼 자리를 넓힌다 — 번역문이 길어도 칸 안에서 덜 줄어들게.
+    # 글자는 그림에서 화소만 지우므로(clean_images) 빈 바탕 위에 써도 된다. 칸 테두리·옆 칸 글자 앞에서 멈춘다.
+    view = None
+    if arr is not None:
+        try:
+            af, to_idx, (fkx, fky) = _frame_view(arr, rot, W, Hh)
+            busy = np.zeros(af.shape[:2], bool)
+            for l in [l for g in groups for l in g["lines"]] + rest:
+                b = l["bbox"]
+                xa, ya = to_idx(b["x0"], b["y0"])
+                xb, yb = to_idx(b["x1"], b["y1"])
+                m = 0.3 * (yb - ya)
+                busy[max(0, int(ya - m)):int(np.ceil(yb + m)), max(0, int(xa - 1)):int(np.ceil(xb + 1))] = True
+            view = (af, to_idx, fkx, fky, busy)
+        except Exception:  # noqa: BLE001
+            view = None
 
     def _ln_rect(l):
-        b = l["bbox"]
+        b = _ubox(l["bbox"], rot)
         r = pymupdf.Rect(clip.x0 + b["x0"] * sx, clip.y0 + b["y0"] * sy, clip.x0 + b["x1"] * sx, clip.y0 + b["y1"] * sy) * der
         r.normalize()
         return r
-    for g in _group(lines, sparse):
-        bx = g["box"]
+    ssz = sx if rot in (90, 270) else sy  # 가로쓰기 좌표의 '높이' 방향 축척
+    for g in groups:
+        g["lines"].sort(key=lambda l: l["bbox"]["y0"])
+        if not any(LETTER.search(l["text"]) for l in g["lines"]):
+            continue
+        fb = g["box"]
+        ub = _ubox({"x0": fb[0], "y0": fb[1], "x1": fb[2], "y1": fb[3]}, rot)
+        bx = [ub["x0"], ub["y0"], ub["x1"], ub["y1"]]
         bg, fg = _colors(pix, [bx[0] * pix.width / W, bx[1] * pix.height / (layout.get("height") or pix.height),
                                bx[2] * pix.width / W, bx[3] * pix.height / (layout.get("height") or pix.height)])
         disp = pymupdf.Rect(clip.x0 + bx[0] * sx, clip.y0 + bx[1] * sy, clip.x0 + bx[2] * sx, clip.y0 + bx[3] * sy)
         r = disp * der
         r.normalize()
-        hs = sorted((l["bbox"]["y1"] - l["bbox"]["y0"]) * sy for l in g["lines"])
+        hs = sorted((l["bbox"]["y1"] - l["bbox"]["y0"]) * ssz for l in g["lines"])
         lh_pt = hs[len(hs) // 2]
         size = round(max(4.0, lh_pt / 1.25) * 2) / 2
-        steps = [(g["lines"][i + 1]["bbox"]["y0"] - g["lines"][i]["bbox"]["y0"]) * sy for i in range(len(g["lines"]) - 1)]
+        steps = [(g["lines"][i + 1]["bbox"]["y0"] - g["lines"][i]["bbox"]["y0"]) * ssz for i in range(len(g["lines"]) - 1)]
         lh = round(statistics.median(steps) / size, 2) if steps else None
         xs0 = [l["bbox"]["x0"] for l in g["lines"]]
         xs1 = [l["bbox"]["x1"] for l in g["lines"]]
@@ -343,31 +653,94 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
         if sparse:  # 도식 상자 안 글은 대개 가운데 — 줄 가운데가 맞으면 가운데
             align = "center" if len(g["lines"]) == 1 or max(cx) - min(cx) < 0.03 * W else "left"
         else:
-            ragged = max(xs0) - min(xs0) > 0.05 * W and max(xs1) - min(xs1) > 0.05 * W  # 양쪽 다 들쭉날쭉 + 가운데 맞음 = 가운데 정렬
-            align = "center" if len(g["lines"]) >= 2 and ragged and max(cx) - min(cx) < 0.02 * W else "left"
+            ragged = max(xs0) - min(xs0) > 0.05 * Wf and max(xs1) - min(xs1) > 0.05 * Wf  # 양쪽 다 들쭉날쭉 + 가운데 맞음 = 가운데 정렬
+            align = "center" if len(g["lines"]) >= 2 and ragged and max(cx) - min(cx) < 0.02 * Wf else "left"
         text = "\n".join(l["text"].strip() for l in g["lines"]) if sparse else " ".join(l["text"].strip() for l in g["lines"])
         text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         conf = round(statistics.mean(l.get("conf") or 0 for l in g["lines"]))
+        room = None
+        if view is not None and fb[2] - fb[0] < 0.4 * Wf:
+            af, to_idx, fkx, fky, busy = view
+            xa, ya = to_idx(fb[0], fb[1])
+            xb, yb = to_idx(fb[2], fb[3])
+            bgc = np.array([int(bg[i:i + 2], 16) for i in (1, 3, 5)], float)
+            hpx = statistics.median((to_idx(0, l["bbox"]["y1"])[1] - to_idx(0, l["bbox"]["y0"])[1]) for l in g["lines"])
+            right = _free_dir(af, (xa, ya, xb, yb), bgc, busy, 0.8 * (xb - xa) + 4 * hpx, skip=1)
+            down = _free_dir(af, (xa, ya, xb + 0.6 * right, yb), bgc, busy, 6 * hpx, skip=0.35 * hpx + 1, down=True)
+            e_r = max(0.0, 0.75 * right - 0.3 * hpx)
+            e_d = max(0.0, 0.8 * down - 0.4 * hpx)
+            if e_r > 0.3 * hpx or e_d > 0.5 * hpx:
+                rb = _ubox({"x0": fb[0], "y0": fb[1], "x1": fb[2] + e_r / fkx, "y1": fb[3] + e_d / fky}, rot)
+                rr = pymupdf.Rect(clip.x0 + rb["x0"] * sx, clip.y0 + rb["y0"] * sy, clip.x0 + rb["x1"] * sx, clip.y0 + rb["y1"] * sy) * der
+                rr.normalize()
+                room = [round(v, 2) for v in rr]
         n += 1
-        segs.append({"id": f"p{pno + 1}-o{n}", "page": pno + 1, "kind": kind, "rot": 0, "translate": True,
+        prot = (rot + page.rotation) % 360  # 쪽 좌표(돌리기 전) 기준 글 방향 — 쪽 자체가 /Rotate로 돌아간 스캔도 맞게
+        segs.append({"id": f"p{pno + 1}-o{n}", "page": pno + 1, "kind": kind, "rot": prot, "translate": True,
                      "bbox": [round(v, 2) for v in r], "size": size, "color": fg, "bold": False, "italic": False,
                      "lh": lh if lh and 1.0 <= lh <= 2.5 else None, "align": align, "colors": {}, "text": text,
                      "chars": len(text), "ocr": {"bg": bg, "conf": conf, "engine": layout.get("engine"),
                                                  "lines": [[round(v, 2) for v in _ln_rect(l)] for l in g["lines"]]}})
+        if room:
+            segs[-1]["ocr"]["room"] = room
+            segs[-1]["ocr"]["valign"] = "top"
+    return segs, n
+
+
+def _norm_sizes(segs, sparse):
     # 한 줄짜리 덩어리는 줄 상자 높이(괄호·밑으로 내린 글자 포함)로 크기를 재 들쭉날쭉하다 → 본문 크기와 비슷하면 본문 크기로 맞춘다
-    multi = sorted(x["size"] for x in segs if "\n" in x["text"] or x["lh"])
-    if multi and not sparse:
+    # 1.4.0: 방향(돌린 표 등)마다 따로 맞추고, 여러 줄 덩어리도 본문과 아주 가까우면 맞춘다 — 표 칸마다 글자 크기가 달라 보이던 문제.
+    #        아래 꼬리 없는 낱말 하나("Exenatide")는 본문의 2/3로 재지므로 한 줄짜리 하한을 0.65로 넓힘
+    if sparse:  # 그림 안 글자도 상자마다 크기가 들쭉날쭉해지지 않게 — 그림의 대표 크기에 가까우면 맞춘다
+        if segs:
+            sizes = sorted(x["size"] for x in segs)
+            body = sizes[len(sizes) // 2]
+            for x in segs:
+                if 0.7 * body <= x["size"] <= 1.4 * body:
+                    x["size"] = body
+        return segs
+    for r in {x.get("rot", 0) for x in segs}:
+        grp = [x for x in segs if x.get("rot", 0) == r]
+        multi = sorted(x["size"] for x in grp if "\n" in x["text"] or x["lh"])
+        if not multi:
+            continue
         body = multi[len(multi) // 2]
-        for x in segs:
-            if not x["lh"] and 0.75 * body <= x["size"] <= 1.35 * body:
+        for x in grp:
+            one = not x["lh"] or x["lh"] > 1.9  # 줄 간격이 글자 크기의 1.9배 넘게 재이면 크기를 작게 잰 것(표 칸 — 글자 상자가 낮음)
+            if (one and 0.65 * body <= x["size"] <= 1.35 * body) or (not one and 0.85 * body <= x["size"] <= 1.18 * body):
                 x["size"] = body
-    elif sparse and segs:  # 그림 안 글자도 상자마다 크기가 들쭉날쭉해지지 않게 — 그림의 대표 크기에 가까우면 맞춘다
-        sizes = sorted(x["size"] for x in segs)
-        body = sizes[len(sizes) // 2]
-        for x in segs:
-            if 0.7 * body <= x["size"] <= 1.4 * body:
-                x["size"] = body
+        _row_sizes(grp, r)
     return segs
+
+
+def _hexd(a, b) -> int:
+    try:
+        return sum(abs(int(a[i:i + 2], 16) - int(b[i:i + 2], 16)) for i in (1, 3, 5))
+    except (TypeError, ValueError):
+        return 999
+
+
+def _row_sizes(grp, rot):
+    """표의 한 행(같은 높이에 나란히 놓인 같은 색 칸 셋 이상)은 글자 크기를 행의 중앙값으로 맞춘다 — 괄호·아래 꼬리가 있는
+    한 줄짜리 머리칸('Trial (agent)')만 크게 재여 다른 칸보다 커 보이던 문제(1.4.0)."""
+    ax = (1, 3) if rot % 180 == 0 else (0, 2)
+    cells = [x for x in grp if not x["lh"] or x["lh"] > 1.9]
+    seen = set()
+    for x in cells:
+        if id(x) in seen:
+            continue
+        a0, a1 = x["bbox"][ax[0]], x["bbox"][ax[1]]
+        band = [y for y in cells if id(y) not in seen and _hexd(y["color"], x["color"]) < 90
+                and _hexd(y["ocr"]["bg"], x["ocr"]["bg"]) < 60
+                and min(a1, y["bbox"][ax[1]]) - max(a0, y["bbox"][ax[0]]) > 0.5 * min(a1 - a0, y["bbox"][ax[1]] - y["bbox"][ax[0]])]
+        if len(band) < 3:
+            continue
+        sz = sorted(y["size"] for y in band)
+        med = sz[len(sz) // 2]
+        for y in band:
+            seen.add(id(y))
+            if 0.6 * med <= y["size"] <= 1.6 * med:
+                y["size"] = med
 
 
 IMG_MAX = 3_000_000  # 웹 읽기 서버로 보내는 그림 바이트 상한 — base64(×1.33)+JSON이 Vercel 요청 상한 4.5MB 안에 들게

@@ -39,7 +39,7 @@ def ring_bg(a: np.ndarray, box, gap: int = 2, width: int = 5) -> np.ndarray:
     얼룩져 상자 안만 보면 바탕이 흐려지고(2026-12-04 실측: 지운 자리가 바탕보다 밝은 얼룩으로 남음), 바깥 띠만 보면 한쪽에 붙은
     도형 테두리 색이 잡힌다('Cell membrane' 아래 상자 테두리). 같은 색이 드물면(사진 스캔) 16단계로 묶은 최빈값의 중앙값. gap·width는 옛 호출 호환용."""
     x0, y0, x1, y1 = box
-    e = 0.5 * max(1.0, y1 - y0)
+    e = 0.5 * max(1.0, min(y1 - y0, x1 - x0))  # 글자 높이 = 짧은 변(세로로 돌린 줄은 상자 높이가 줄 길이)
     X0, Y0, X1, Y1 = _clip(a, x0 - e, y0 - e, x1 + e, y1 + e)
     px = a[Y0:Y1, X0:X1].reshape(-1, 3)
     if not len(px):
@@ -230,10 +230,13 @@ def _long_runs(mask: np.ndarray, axis: int, minlen: float, lo: int = -1, hi: int
     return out if axis == 0 else out.T
 
 
-def erase(a: np.ndarray, box, pad: float = 0.0) -> bool:
+def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None) -> bool:
     """상자 안의 글자 화소만 둘레 바탕색으로 바꾼다(제자리 수정). 선·도형 테두리는 색이 다르거나 상자 밖까지 곧게 이어져 남는다."""
     x0, y0, x1, y1 = box
-    h = max(1.0, y1 - y0)
+    # 1.4.0: 세로로 돌린 줄(상자가 가로보다 세로로 긺)은 짧은 변이 글자 높이이고, 줄 방향이 세로다
+    if vert is None:
+        vert = (y1 - y0) > 1.5 * (x1 - x0)
+    h = max(1.0, (x1 - x0) if vert else (y1 - y0))
     p = max(1.0, pad)
     bx = _clip(a, x0 - p, y0 - p, x1 + p, y1 + p)
     if bx[2] <= bx[0] or bx[3] <= bx[1]:
@@ -259,8 +262,9 @@ def erase(a: np.ndarray, box, pad: float = 0.0) -> bool:
     big = np.abs(a[ex[1]:ex[3], ex[0]:ex[2]].astype(float) - bg).sum(axis=-1) > 40
     oy, ox = bx[1] - ex[1], bx[0] - ex[0]
     q = 0.3 * h
-    keep = (_long_runs(big, 0, 1.3 * h, int(oy - q), int(oy + (bx[3] - bx[1]) + q))
-            | _long_runs(big, 1, 3.0 * h, int(ox - q), int(ox + (bx[2] - bx[0]) + q)))
+    lv, lh = (3.0, 1.3) if vert else (1.3, 3.0)  # 줄 방향으로는 글자가 길게 이어지므로 더 긴 선만 선으로 본다
+    keep = (_long_runs(big, 0, lv * h, int(oy - q), int(oy + (bx[3] - bx[1]) + q))
+            | _long_runs(big, 1, lh * h, int(ox - q), int(ox + (bx[2] - bx[0]) + q)))
     k2 = keep.copy()  # 선 가장자리의 번진 화소까지
     for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         k2 |= np.roll(np.roll(keep, dy, 0), dx, 1)

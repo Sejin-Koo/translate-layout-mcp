@@ -416,6 +416,11 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
             t = tr.get(s["id"])
             changed = t is not None and _norm(t) != _norm(s["text"])
             if not changed and not all_text:
+                if s.get("kind") == "figure_text" and s.get("ocr", {}).get("room"):
+                    # 1.4.0: 번역이 원문과 같은 그림 글('PI3K → Akt')도 후보로 — 이웃 글상자가 함께 줄어들면 같은 크기로 다시 써서
+                    # 그것만 원래 크기로 남아 커 보이지 않게(fit_ocr이 쓸지 정한다)
+                    rows.append({"seg": s, "room": _room(s, items, page.cropbox), "css": _css(s), "changed": False, "same": True,
+                                 "html": to_html(s["text"], s.get("colors", {}), False, s["color"])})
                 continue
             body = to_html(t if changed else s["text"], s.get("colors", {}), keep_words and changed, s["color"])
             rows.append({"seg": s, "room": _room(s, items, page.cropbox), "html": body, "css": _css(s), "changed": changed})
@@ -453,22 +458,35 @@ def fit_ocr(doc, pl: dict, arch) -> None:
 
         def put(r, size):
             css = _css(r["seg"], size)
-            return css, pg.insert_htmlbox(r["room"], r["html"], css=css, archive=arch, scale_low=0.4)
+            return css, pg.insert_htmlbox(r["room"], r["html"], css=css, archive=arch, scale_low=0.4,
+                                          rotate=r["seg"].get("rot", 0))
 
         for r in rs:
             r["css"], (r["spare"], r["scale"]) = put(r, None)
         groups: dict = {}
         for r in rs:
             groups.setdefault((r["seg"]["kind"], r["seg"]["size"]), []).append(r)
+        drop = set()
         for g in groups.values():
-            ok = sorted(r["scale"] for r in g if r["spare"] >= 0)
-            if len(g) < 2 or not ok:
+            ok = sorted(r["scale"] for r in g if r["spare"] >= 0 and not r.get("same"))
+            if not ok or len([r for r in g if not r.get("same")]) + (1 if any(r.get("same") for r in g) else 0) < 2:
+                drop |= {id(r) for r in g if r.get("same")}
                 continue
             target = max(ok[0], 0.85 * ok[len(ok) // 2])  # 한두 칸만 유난히 좁으면 그 칸만 더 줄인다
             for r in g:
-                if r["scale"] > target + 0.01:
+                if r.get("same"):
+                    if target >= 0.9:  # 이웃이 거의 안 줄었으면 원래 그림 글 그대로
+                        drop.add(id(r))
+                        continue
                     r["css"], (r["spare"], sc) = put(r, r["seg"]["size"] * target)
                     r["scale"] = target * sc
+                    r["changed"] = True  # 그림에서 지우고 같은 크기로 다시 쓴다
+                elif r["scale"] > target + 0.01:
+                    r["css"], (r["spare"], sc) = put(r, r["seg"]["size"] * target)
+                    r["scale"] = target * sc
+        kept = {r["seg"]["id"] for r in rs if r.get("same") and id(r) not in drop}
+        rows[:] = [r for r in rows if id(r) not in drop and not (r.get("hidden") and r["seg"]["id"] in kept)]
+        rs = [r for r in rs if id(r) not in drop]
         for r in rs:
             if r["seg"]["ocr"].get("valign") == "middle" and r["spare"] > 0.5:
                 rm = pymupdf.Rect(r["room"])
@@ -512,7 +530,9 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
             kx, ky = a.shape[1] / bb.width, a.shape[0] / bb.height
             for b in lines:
                 box = ((b.x0 - bb.x0) * kx, (b.y0 - bb.y0) * ky, (b.x1 - bb.x0) * kx, (b.y1 - bb.y0) * ky)
-                figtext.erase(a, box, pad=0.35 * (box[3] - box[1]))
+                # 둘레 폭은 글자 높이 기준 — 세로로 돌린 줄은 상자 높이가 줄 길이라 짧은 변을 쓴다(1.4.0: 머리칸 짙은 바탕이 흰색으로 지워지던 문제)
+                vt = s.get("rot", 0) % 180 == 90
+                figtext.erase(a, box, pad=0.35 * ((box[2] - box[0]) if vt else (box[3] - box[1])), vert=vt)
             done.add(s["id"])
             arrays.setdefault("_dirty", set()).add(x)
     for x in arrays.get("_dirty", set()):  # 그림 흐름을 제자리에서 바꾼다(replace_image는 같은 그림을 두 벌 남겨 파일이 커짐)
@@ -598,6 +618,10 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
                 page.draw_rect(rc, color=None, fill=_rgb(s["ocr"]["bg"]), overlay=True)
             spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
                                                scale_low=0.4 if s.get("ocr") else 0.5, rotate=r["seg"].get("rot", 0))
+            if spare < 0 and s.get("ocr"):
+                # 1.4.0: 인식한 글은 원래 글자를 이미 지웠으므로 넘친다고 비워 두면 그 자리가 빈칸이 된다 — 얼마든 줄여서라도 쓴다
+                spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
+                                                   scale_low=0, rotate=r["seg"].get("rot", 0))
             report["placed"] += 1
             if spare < 0:
                 report["overflow"].append(r["seg"]["id"])
