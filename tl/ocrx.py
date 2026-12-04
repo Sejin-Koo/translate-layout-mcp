@@ -642,9 +642,10 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
         disp = pymupdf.Rect(clip.x0 + bx[0] * sx, clip.y0 + bx[1] * sy, clip.x0 + bx[2] * sx, clip.y0 + bx[3] * sy)
         r = disp * der
         r.normalize()
-        hs = sorted((l["bbox"]["y1"] - l["bbox"]["y0"]) * ssz for l in g["lines"])
-        lh_pt = hs[len(hs) // 2]
-        size = round(max(4.0, lh_pt / 1.25) * 2) / 2
+        # 1.4.1: 줄 상자 높이(잉크 높이)를 낱자 모양으로 em으로 바꿔 잰다(그림 속 글과 같은 _em). 전에는 높이 ÷ 1.25로 잡아
+        # 원래 크기보다 20% 남짓 작게 들어갔다(같은 논문 원본 PDF 대조: 본문 9pt → 7pt, 표 7pt → 5.5~6pt, 제목 13.5pt → 10pt)
+        hs = sorted(_em(l["text"], (l["bbox"]["y1"] - l["bbox"]["y0"]) * ssz) for l in g["lines"])
+        size = round(max(4.0, hs[len(hs) // 2]) * 2) / 2
         steps = [(g["lines"][i + 1]["bbox"]["y0"] - g["lines"][i]["bbox"]["y0"]) * ssz for i in range(len(g["lines"]) - 1)]
         lh = round(statistics.median(steps) / size, 2) if steps else None
         xs0 = [l["bbox"]["x0"] for l in g["lines"]]
