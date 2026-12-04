@@ -27,10 +27,10 @@ from urllib.parse import parse_qs, quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tl import checks, ooxml, pdfx, store  # noqa: E402
+from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.0.0"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.1.0"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -44,7 +44,8 @@ INSTRUCTIONS = (
     "문서를 원래 배치(쪽·단·표·그림 위치·글자 크기·색)를 지킨 채 번역해 PDF·Word·PowerPoint·Excel로 돌려주는 서버입니다. "
     "번역은 부르는 쪽(모델)이 하고, 서버는 글 덩어리를 꺼내 주고 번역문을 제자리에 넣습니다. "
     "순서: doc_open → doc_segments → (번역) → doc_put → 남은 덩어리가 없을 때까지 반복 → doc_build. "
-    "PDF는 PDF·Word·PPT로, Word·PPT·Excel 원본은 같은 형식으로 만듭니다. "
+    "PDF는 PDF·Word·PPT로, Word·PPT·Excel·한글(HWPX)·HTML 원본은 같은 형식으로, 메일(.eml·.msg)은 .eml로 만듭니다. "
+    "덩어리의 <c1>·<c2>는 원문에서 서식(색·링크·글꼴 등)이 다른 부분이라 같은 뜻의 낱말에 그대로 둘러 둡니다. "
     "덩어리 글의 <b>·<i>·<sup>·<sub>·<c1> 같은 태그는 같은 뜻의 낱말에 그대로 둘러 두고, 숫자·기호·인용 번호·약어는 바꾸지 않습니다. "
     "글자 정보가 없는 스캔 쪽은 아직 다루지 않습니다(doc_open 결과의 scanned_pages)."
 )
@@ -59,7 +60,7 @@ TOOLS = [
             "curl -sS -T 파일 \"put_url\". 4MB가 넘으면 split -b 4000000 으로 나눠 조각마다 put_url에 &part=0,1,2… 를 붙여 차례로 올린다. "
             "다 올린 뒤 doc_open(upload_id)를 부른다. 공개 주소가 있는 파일은 이 단계 없이 doc_open(source_url)로 바로 연다."),
         "inputSchema": {"type": "object", "required": ["filename"], "properties": {
-            "filename": {"type": "string", "description": "파일 이름(확장자로 형식을 판단: pdf·docx·pptx·xlsx)"},
+            "filename": {"type": "string", "description": "파일 이름(확장자로 형식을 판단: pdf·docx·pptx·xlsx·hwpx·eml·msg·html)"},
             "size_bytes": {"type": "integer", "description": "파일 크기(알면 — 나눠 올릴 조각 수를 알려 줌)"}}},
     },
     {
@@ -102,11 +103,11 @@ TOOLS = [
         "name": "doc_build",
         "description": (
             "번역문을 원문 자리에 넣어 파일을 만든다. PDF 원본: formats에 pdf(기본)·docx·pptx — Word·PPT는 쪽마다 글자를 지운 바탕 그림 위에 고칠 수 있는 글상자를 얹는다. "
-            "Word·PPT·Excel 원본: 같은 형식(표·그림·차트·서식 유지). 결과: 받기 주소(1시간, 게이트키 없이 — curl -sS -o 파일이름 \"url\"), "
+            "Word·PPT·Excel·한글(HWPX)·HTML 원본: 같은 형식(표·그림·차트·서식 유지). 메일(.eml·Outlook .msg): 제목·본문만 바꾼 .eml(보낸·받는 사람·첨부 유지). 결과: 받기 주소(1시간, 게이트키 없이 — curl -sS -o 파일이름 \"url\"), "
             "점검(번역문이 없는 덩어리, 숫자가 원문과 다른 덩어리, 태그 문제, 칸이 좁아 글자를 줄인 덩어리·넘친 덩어리)."),
         "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {
             "doc_id": {"type": "string"},
-            "formats": {"type": "array", "items": {"type": "string", "enum": ["pdf", "docx", "pptx", "xlsx"]}},
+            "formats": {"type": "array", "items": {"type": "string", "enum": ["pdf", "docx", "pptx", "xlsx", "hwpx", "eml", "html"]}},
             "pages": {"type": "string", "description": "만들 쪽 범위(PDF만, 예: 1-2). 쪽이 많으면 나눠 만든다(한 번에 120쪽까지)"},
             "target_lang": {"type": "string"},
             "filename": {"type": "string", "description": "만들 파일 이름(확장자 빼고). 기본: 원래 이름_언어"}}},
@@ -201,10 +202,28 @@ def _fetch(url: str) -> tuple[bytes, str]:
 def _kind(filename: str, data: bytes) -> str:
     if data[:5] == b"%PDF-" or filename.lower().endswith(".pdf"):
         return "pdf"
-    k = ooxml.kind_of(filename, data)
+    if re.search(r"\.(hwp|doc|xls|ppt)$", filename.lower()):
+        raise ValueError("옛 형식(HWP·DOC·XLS·PPT)은 아직 열지 못합니다 — 한글·Office에서 HWPX·DOCX·XLSX·PPTX로 다시 저장해 올리세요")
+    if hwpx.is_hwpx(filename, data):
+        return "hwpx"
+    k = ooxml.kind_of(filename, data) or mail.kind_of(filename, data)
     if not k:
-        raise ValueError("지원하지 않는 형식입니다 — PDF·DOCX·PPTX·XLSX만 됩니다(HWP·DOC 등은 다음 단계)")
+        raise ValueError("지원하지 않는 형식입니다 — PDF·DOCX·PPTX·XLSX·HWPX·EML·MSG·HTML이 됩니다"
+                         "(HWP·DOC·PPT·XLS 같은 옛 형식은 한글·Office에서 새 형식으로 저장해 올리세요)")
     return k
+
+
+OUT_FMT = {"msg": "eml"}  # Outlook 메일은 .eml로 돌려줌(Outlook에서 그대로 열림)
+
+
+def _extract(kind, data):
+    if kind == "pdf":
+        return pdfx.extract(data)
+    if kind == "hwpx":
+        return hwpx.extract(data)
+    if kind in ("eml", "msg", "html"):
+        return mail.extract(data, kind)
+    return ooxml.extract(data, kind)
 
 
 # ---------------- 도구 ----------------
@@ -257,10 +276,7 @@ def t_open(a):
         raise ValueError("upload_id·source_url·content_base64 중 하나가 필요합니다")
     kind = _kind(name, data)
     t0 = time.time()
-    if kind == "pdf":
-        ex = pdfx.extract(data)
-    else:
-        ex = ooxml.extract(data, kind)
+    ex = _extract(kind, data)
     segs = ex["segments"]
     doc_id = "d" + secrets.token_hex(8)
     src_n = store.put_bytes(f"src:{doc_id}", data)
@@ -358,7 +374,7 @@ def t_build(a):
         raise ValueError("원본이 만료됐습니다 — doc_open부터 다시 하세요")
     lang = (a.get("target_lang") or m.get("lang") or "ko").strip()
     kind = m["kind"]
-    fmts = a.get("formats") or ([kind] if kind != "pdf" else ["pdf"])
+    fmts = a.get("formats") or [OUT_FMT.get(kind, kind)]
     if isinstance(fmts, str):
         fmts = [x.strip() for x in fmts.split(",") if x.strip()]
     stem = a.get("filename") or (re.sub(r"\.[A-Za-z0-9]+$", "", m["name"] or "document") + "_" + lang)
@@ -384,10 +400,14 @@ def t_build(a):
         elif kind == "pdf" and f in ("docx", "pptx"):
             from tl import officex
             out = (officex.to_docx if f == "docx" else officex.to_pptx)(data, segs, tr, lang)
+        elif kind == "hwpx" and f == "hwpx":
+            out, rep = hwpx.build(data, tr, lang)
+        elif kind in ("eml", "msg", "html") and f == OUT_FMT.get(kind, kind):
+            out, rep = mail.build(data, kind, tr, lang)
         elif kind != "pdf" and f == kind:
             out, rep = ooxml.build(data, kind, tr, lang)
         else:
-            raise ValueError(f"{kind} 원본에서는 {f}를 만들 수 없습니다")
+            raise ValueError(f"{kind} 원본에서는 {f}를 만들 수 없습니다 — {OUT_FMT.get(kind, kind)}로 만듭니다")
         key = f"out:{doc_id}:{f}"
         n = store.put_bytes(key, out)
         fname = f"{stem}.{f}"
@@ -423,7 +443,7 @@ def t_close(a):
     m = store.get_json(f"doc:{doc_id}:meta") or {}
     for k in ("src", "seg"):
         store.del_bytes(f"{k}:{doc_id}")
-    for f in ("pdf", "docx", "pptx", "xlsx"):
+    for f in ("pdf", "docx", "pptx", "xlsx", "hwpx", "eml", "html"):
         store.del_bytes(f"out:{doc_id}:{f}")
     store.delete(f"doc:{doc_id}:meta", f"tr:{doc_id}")
     return {"deleted": bool(m)}
@@ -493,7 +513,8 @@ async def _send(send, status, payload=None, headers=None):
 
 CTYPE = {"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
          "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+         "hwpx": "application/hwp+zip", "eml": "message/rfc822", "html": "text/html; charset=utf-8"}
 
 
 async def _signed(scope, receive, send, method, q):

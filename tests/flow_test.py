@@ -44,7 +44,7 @@ for i in range(0, len(data), mcp.PART):
     r = asyncio.run(asgi("PUT", up["put_url"] + f"&part={i // mcp.PART}", data[i:i + mcp.PART]))
     assert r["status"] == 200, r
 op = call("doc_open", {"upload_id": up["upload_id"]})
-print("open", {k: op[k] for k in ("format", "pages", "segments_to_translate", "chars_to_translate", "by_kind", "seconds")})
+print("open", {k: op.get(k) for k in ("format", "pages", "segments_to_translate", "chars_to_translate", "by_kind", "seconds")})
 doc = op["doc_id"]
 n = 0
 while True:
