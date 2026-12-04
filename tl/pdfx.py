@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+import numpy as np
 import pymupdf
 
 from .markup import esc, plain, to_html
@@ -512,8 +513,20 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
                 figtext.erase(a, box, pad=0.35 * (box[3] - box[1]))
             done.add(s["id"])
             arrays.setdefault("_dirty", set()).add(x)
-    for x in arrays.get("_dirty", set()):
-        doc[0].replace_image(x, pixmap=figtext.to_pixmap(arrays[x]))
+    for x in arrays.get("_dirty", set()):  # 그림 흐름을 제자리에서 바꾼다(replace_image는 같은 그림을 두 벌 남겨 파일이 커짐)
+        a = arrays[x]
+        dct = "DCTDecode" in (doc.xref_get_key(x, "Filter")[1] or "")
+        if dct:  # 원본이 JPEG면 JPEG로(PNG로 바꾸면 2~3배 커짐)
+            doc.update_stream(x, figtext.to_pixmap(a).tobytes("jpeg", jpg_quality=92), compress=False)
+            doc.xref_set_key(x, "Filter", "/DCTDecode")
+        else:
+            doc.update_stream(x, np.ascontiguousarray(a, dtype=np.uint8).tobytes(), compress=True)
+        doc.xref_set_key(x, "DecodeParms", "null")
+        doc.xref_set_key(x, "Decode", "null")
+        doc.xref_set_key(x, "ColorSpace", "/DeviceRGB")
+        doc.xref_set_key(x, "BitsPerComponent", "8")
+        doc.xref_set_key(x, "Width", str(a.shape[1]))
+        doc.xref_set_key(x, "Height", str(a.shape[0]))
     return done
 
 

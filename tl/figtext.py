@@ -273,8 +273,8 @@ def erase(a: np.ndarray, box, pad: float = 0.0) -> bool:
     exa = a[ex[1]:ex[3], ex[0]:ex[2]].astype(float)
     ring = np.ones(exa.shape[:2], bool)
     ring[oy:oy + m.shape[0], ox:ox + m.shape[1]] = False
-    ring &= np.abs(exa - bg).sum(axis=-1) <= 24
-    fill = exa[ring].mean(axis=0) if ring.sum() >= 20 else bg
+    ring &= np.abs(exa - bg).sum(axis=-1) <= 15
+    fill = np.median(exa[ring], axis=0) if ring.sum() >= 20 else bg
     blk[m] = np.round(fill).astype(np.uint8)
     return True
 
