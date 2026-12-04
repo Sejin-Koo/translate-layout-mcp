@@ -109,6 +109,7 @@ def to_pptx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150) -> b
             for pi, para in enumerate(r["paras"]):
                 p = tf.paragraphs[0] if pi == 0 else tf.add_paragraph()
                 p.alignment = al.get(r["align"], PP_ALIGN.LEFT)
+                p._p.get_or_add_pPr().set("eaLnBrk", "0")  # 한국어를 낱말 단위로 줄바꿈(글자 중간에서 끊지 않음)
                 if r["lh"]:
                     p.line_spacing = min(max(r["lh"], 1.0), 1.9) * 0.83  # PPT 줄 간격 1.0 ≈ 글자 크기의 1.2배
                 for (t, b, i, sup, sub, col) in para:
@@ -218,7 +219,9 @@ def to_docx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150) -> b
             for para in r["paras"]:
                 rr = "".join(_wrun(t, b or r["bold"], i or r["italic"], sup, sub, col, r["size"])
                              for (t, b, i, sup, sub, col) in para) or ""
-                ps.append(f'<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{lh}" w:lineRule="exact"/>'
+                # 한글·숫자 사이 자동 간격을 끈다(Word가 '2026 년'처럼 띄워 보이게 함)
+                ps.append(f'<w:p><w:pPr><w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>'
+                          f'<w:spacing w:before="0" w:after="0" w:line="{lh}" w:lineRule="exact"/>'
                           f'<w:jc w:val="{al.get(r["align"], "left")}"/></w:pPr>{rr}</w:p>')
             parts.append(_anchor(None, idx, (cx - w / 2) * EMU, (cy - h / 2) * EMU, w * EMU, h * EMU,
                                  "".join(ps), False, r["rot"], name=r["id"]))

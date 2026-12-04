@@ -392,7 +392,10 @@ def _replace(kind, runs, text, colors, target_ko):
         if t.text != t.text.strip():
             t.set(XML_SPACE, "preserve")
         return
-    proto = next((r for r in runs if etree.QName(r).localname == "r"), runs[0])
+    _t, _c, base = _group_markup(kind, runs)
+    rr = [r for r in runs if etree.QName(r).localname == "r"]
+    # 덩어리 기본 서식인 조각을 바탕으로(첫 조각이 굵은 낱말이면 전체가 굵어지는 것을 막음)
+    proto = next((r for r in rr if _run_style(kind, r) == base), rr[0] if rr else runs[0])
     parent = proto.getparent()
     pos = parent.index(runs[0])
     new = _new_runs(kind, proto, text, colors, target_ko)
@@ -400,3 +403,9 @@ def _replace(kind, runs, text, colors, target_ko):
         r.getparent().remove(r)
     for k, r in enumerate(new):
         parent.insert(pos + k, r)
+    if kind == "pptx" and target_ko and etree.QName(parent).localname == "p":
+        ppr = parent.find(f"{{{A}}}pPr")
+        if ppr is None:
+            ppr = etree.Element(f"{{{A}}}pPr")
+            parent.insert(0, ppr)
+        ppr.set("eaLnBrk", "0")  # 한국어를 낱말 단위로 줄바꿈

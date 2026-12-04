@@ -326,7 +326,7 @@ def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
     if seg.get("region") or (seg.get("lh") is None and seg.get("align") == "left"):
         for _, f in fr:
             if f.x0 >= r.x1 - 1 and min(f.y1, r.y1) - max(f.y0, r.y0) > 1:
-                right = min(right, f.x0 - 3)
+                right = min(right, f.x0 - 4)
         x1 = max(x1, right)
     y1 = max(r.y1, bottom) if seg.get("kind") != "header_footer" else r.y1 + 0.3 * seg["size"]
     if seg.get("lh") is None:
