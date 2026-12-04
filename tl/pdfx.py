@@ -97,6 +97,8 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
                     out.append("\n")
                 elif last.endswith("-") and lsp[0]["text"][:1].islower():
                     out[-1] = re.sub(r"-((?:</?\w+>)*)$", r"\1", out[-1])  # 줄 끝 하이픈(뒤에 닫는 태그가 있어도)
+                elif last.endswith("-") and lsp[0]["text"][:1].isalnum():
+                    pass  # 1.3.4: 'CDR-\nSB'·'peptidase-\n4'처럼 하이픈이 낱말의 일부면 띄우지 않고 붙인다(전에는 'CDR- SB'로 넘어가 번역문에 그대로 남음)
                 elif last and not last.endswith(" ") and not (CJK.search(last[-1:]) and CJK.search(lsp[0]["text"][:1])):
                     out.append(" ")
         base_y = _base_line(max(lsp, key=lambda z: z["size"])["origin"], rot)
