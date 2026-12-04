@@ -4,16 +4,19 @@ from __future__ import annotations
 import re
 from collections import Counter
 
-from .markup import plain
+import html
+
+from .markup import TAG_RE
 
 _NUM = re.compile(r"(?<![A-Za-z0-9.])[-−–]?\d[\d,]*(?:\.\d+)?%?")
 
 
 def numbers(s: str) -> Counter:
-    t = plain(s).replace("−", "-").replace("–", "-")
+    t = html.unescape(TAG_RE.sub(" ", s or "")).replace("−", "-").replace("–", "-")
     out = Counter()
     for m in _NUM.finditer(t):
-        v = m.group(0).replace(",", "") if re.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?%?", m.group(0).lstrip("-")) else m.group(0)
+        g = m.group(0).rstrip(",")
+        v = g.replace(",", "") if re.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?%?", g.lstrip("-")) else g
         out[v.lstrip("-")] += 1
     return out
 

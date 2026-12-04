@@ -363,7 +363,7 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
 
 def measure(doc, pl: dict) -> None:
     """각 자리에 글이 들어갈 때의 축소 비율·넘침을 잰다(빈 쪽에 그려 보고 버림)."""
-    arch = pymupdf.Archive(FONT_DIR)
+    arch = font_archive(pl)
     scratch = pymupdf.open()
     for pno, rows in pl.items():
         cb = doc[pno].cropbox
@@ -374,11 +374,33 @@ def measure(doc, pl: dict) -> None:
             r["spare"], r["scale"] = spare, scale
 
 
+def font_archive(pl: dict) -> pymupdf.Archive:
+    """쓰는 글자만 남긴 글꼴로 — 원본 글꼴(6MB)을 넣는 횟수만큼 메모리가 늘어 함수가 죽는 것을 막는다."""
+    import tempfile
+    from fontTools import subset
+    chars = set("0123456789 .,-–—()[]%")
+    for rows in pl.values():
+        for r in rows:
+            chars.update(plain(r["html"]))
+    d = tempfile.mkdtemp(prefix="tlfont")
+    for name in ("NotoSansKR-Regular.ttf", "NotoSansKR-Bold.ttf"):
+        opt = subset.Options()
+        opt.layout_features = ["*"]
+        opt.name_IDs = ["*"]
+        opt.notdef_outline = True
+        f = subset.load_font(os.path.join(FONT_DIR, name), opt)
+        sub = subset.Subsetter(opt)
+        sub.populate(text="".join(chars))
+        sub.subset(f)
+        subset.save_font(f, os.path.join(d, name), opt)
+    return pymupdf.Archive(d)
+
+
 def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = "ko") -> tuple[bytes, dict]:
     """번역문을 원문 자리에 넣은 PDF와 점검 결과."""
     doc = open_doc(data)
-    arch = pymupdf.Archive(FONT_DIR)
     pl = plan(doc, segs, tr, target_lang)
+    arch = font_archive(pl)
     report = {"placed": 0, "shrunk": [], "overflow": []}
     for pno, page in enumerate(doc):
         rows = pl.get(pno) or []
