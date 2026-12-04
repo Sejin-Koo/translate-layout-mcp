@@ -68,16 +68,44 @@ def _layout(data: bytes, segs, tr, target_lang, dpi):
     return pages
 
 
+def dump_pages(pages) -> bytes:
+    """나눠 만든 쪽 배치(바탕 그림 + 글상자)를 보관소에 두려고 바이트로(1.5.0 — 긴 문서를 쪽 묶음으로 나눠 만든 뒤 한 파일로 합침)."""
+    import base64
+    import json
+    out = []
+    for pg in pages:
+        rows = [dict(r, rect=[r["rect"].x0, r["rect"].y0, r["rect"].x1, r["rect"].y1]) for r in pg["rows"]]
+        out.append({"w": pg["w"], "h": pg["h"], "bg": base64.b64encode(pg["bg"]).decode(), "rows": rows})
+    return json.dumps(out, ensure_ascii=False).encode()
+
+
+def load_pages(raw: bytes):
+    import base64
+    import json
+    pages = json.loads(raw)
+    for pg in pages:
+        pg["bg"] = base64.b64decode(pg["bg"])
+        for r in pg["rows"]:
+            r["rect"] = pymupdf.Rect(r["rect"])
+            r["paras"] = [[tuple(x) for x in para] for para in r["paras"]]
+    return pages
+
+
+def layout(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150):
+    return _layout(data, segs, tr, target_lang, dpi)
+
+
 # ---------------- PowerPoint ----------------
 
-def to_pptx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150) -> bytes:
+def to_pptx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150, pages=None) -> bytes:
     from pptx import Presentation
     from pptx.dml.color import RGBColor
     from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
     from pptx.oxml.ns import qn
     from pptx.util import Emu, Pt
 
-    pages = _layout(data, segs, tr, target_lang, dpi)
+    if pages is None:
+        pages = _layout(data, segs, tr, target_lang, dpi)
     prs = Presentation()
     prs.slide_width = Emu(int(pages[0]["w"] * EMU))
     prs.slide_height = Emu(int(pages[0]["h"] * EMU))
@@ -184,12 +212,13 @@ def _anchor(rid_or_none, idx, x, y, w, h, inner, behind, rot=0, name="s"):
             f'</mc:Choice></mc:AlternateContent></w:r>')
 
 
-def to_docx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150) -> bytes:
+def to_docx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150, pages=None) -> bytes:
     import docx
     from docx.oxml import parse_xml
     from docx.shared import Pt
 
-    pages = _layout(data, segs, tr, target_lang, dpi)
+    if pages is None:
+        pages = _layout(data, segs, tr, target_lang, dpi)
     d = docx.Document()
     st = d.styles["Normal"]
     st.font.name = FONT

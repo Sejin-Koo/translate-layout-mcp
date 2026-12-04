@@ -158,3 +158,28 @@ def hdel(key: str, *fields: str):
 
 def touch(key: str, ttl: int = TTL):
     _cmd("EXPIRE", PREFIX + key, ttl)
+
+
+def touch_bytes(key: str, ttl: int = TTL):
+    """put_bytes로 둔 조각 전체의 만료 시간을 바꾼다."""
+    n = _cmd("GET", f"{PREFIX}{key}:n")
+    cmds = [["EXPIRE", f"{PREFIX}{key}:{i}", ttl] for i in range(int(n or 0))] + [["EXPIRE", f"{PREFIX}{key}:n", ttl]]
+    for i in range(0, len(cmds), 20):
+        _pipe(cmds[i:i + 20])
+
+
+def db_bytes() -> int:
+    """보관소 전체 데이터 크기(바이트) — 중계 서버 등과 함께 쓰는 Upstash 무료 요금제(250MB)를 넘지 않게 볼 때. 모르면 0."""
+    if not URL:
+        return 0
+    try:
+        info = _cmd("INFO") or ""
+    except Exception:  # noqa: BLE001
+        return 0
+    for line in str(info).splitlines():
+        if line.startswith("total_data_size:"):
+            try:
+                return int(line.split(":", 1)[1].strip())
+            except ValueError:
+                return 0
+    return 0
