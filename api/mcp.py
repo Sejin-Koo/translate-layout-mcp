@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.3.0"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.3.1"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -80,10 +80,10 @@ TOOLS = [
             "content_base64": {"type": "string"},
             "target_lang": {"type": "string", "description": "번역할 언어(기본 ko). 한국어면 낱말이 줄 끝에서 쪼개지지 않게 넣는다"},
             "ocr_engine": {"type": "string", "enum": ["prefer_google", "auto", "tesseract", "google"],
-                           "description": "글자 없는 스캔 쪽·그림 파일의 글자 인식 엔진. prefer_google(기본): 이번 달 구글 무료분(1,000쪽) 안이면 구글, 넘으면 무료 인식 — 번역은 숫자·한글 띄어쓰기 오류가 결과에 그대로 남아 무료 인식만으로는 부족함. auto: 무료 인식 후 신뢰도 낮은 쪽만 구글. tesseract: 무료만. google: 무료분을 넘어도 구글(유료)"},
+                           "description": "글자 없는 스캔 쪽·그림 파일의 글자 인식 엔진. prefer_google(기본): 이번 달 구글 5,000쪽(처음 1,000쪽 무료) 안이면 구글, 넘으면 무료 인식(tesseract — 한글 스캔 글자 8~10%를 틀리고 도표 글 상자를 놓쳐 번역에는 부족함). auto: 무료 인식 후 신뢰도 낮은 쪽만 구글. tesseract: 무료만. google: 구글만(5,000쪽에서 멈춤)"},
             "figures": {"type": "boolean", "description": "PDF 안 그림(도식·차트)의 글자도 인식해 번역할지(기본 true)"},
             "figure_engine": {"type": "string", "enum": ["prefer_google", "auto", "tesseract", "google"],
-                              "description": "그림 속 글자 인식 엔진(기본 prefer_google — 이번 달 구글 무료분 안이면 구글)"}}},
+                              "description": "그림 속 글자 인식 엔진(기본 prefer_google — 이번 달 구글 5,000쪽 안이면 구글)"}}},
     },
     {
         "name": "doc_segments",
