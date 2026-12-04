@@ -179,7 +179,7 @@ def _group_markup(kind, runs):
         for w in wraps:
             x = f"<{w}>{x}</{w}>"
         out.append(x)
-    text = re.sub(r"</(\w+)><\1>", "", "".join(out))
+    text = re.sub(r"</(\w+)>(\s*)<\1>", r"\2", "".join(out))
     return text, colors, base
 
 

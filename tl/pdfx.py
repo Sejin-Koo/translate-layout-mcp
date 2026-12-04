@@ -90,7 +90,7 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
                 if new_para:
                     out.append("\n")
                 elif last.endswith("-") and lsp[0]["text"][:1].islower():
-                    out[-1] = out[-1][:-1]
+                    out[-1] = re.sub(r"-((?:</?\w+>)*)$", r"\1", out[-1])  # 줄 끝 하이픈(뒤에 닫는 태그가 있어도)
                 elif last and not last.endswith(" ") and not (CJK.search(last[-1:]) and CJK.search(lsp[0]["text"][:1])):
                     out.append(" ")
         base_y = _base_line(max(lsp, key=lambda z: z["size"])["origin"], rot)
@@ -118,7 +118,7 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
                 txt = f"<{w}>{txt}</{w}>"
             out.append(txt)
         prev = lb if prev is None or abs(lb.y0 - prev.y0) >= 0.3 * size else prev | lb
-    text = re.sub(r"</(\w+)><\1>", "", "".join(out))  # 같은 서식이 이어진 조각을 합친다
+    text = re.sub(r"</(\w+)>(\s*)<\1>", r"\2", "".join(out))  # 같은 서식이 이어진 조각을 합친다
     text = re.sub(r"[ \t]+\n", "\n", re.sub(r" {2,}", " ", text)).strip()
     bb = pymupdf.Rect(bbox) if bbox else pymupdf.Rect()
     if not bbox:
@@ -241,6 +241,15 @@ def extract(data: bytes) -> dict:
         for b in tab_blocks:
             rot = Counter(_line_rot(l) for l in b["lines"]).most_common(1)[0][0]
             region[rot] = region.get(rot, pymupdf.Rect()) | pymupdf.Rect(b["bbox"])
+        # 표 영역 안에 있는 다른 블록(한 칸의 줄만 든 블록)도 같은 표로 묶는다
+        for b in blocks:
+            if b in tab_blocks or not b.get("lines"):
+                continue
+            rot = Counter(_line_rot(l) for l in b["lines"]).most_common(1)[0][0]
+            reg = region.get(rot)
+            bb = pymupdf.Rect(b["bbox"])
+            if reg is not None and bb.get_area() > 0 and (bb & reg).get_area() > 0.6 * bb.get_area():
+                tab_blocks.append(b)
         for rot, reg in region.items():
             pool = [l for b in tab_blocks for l in b["lines"] if _line_rot(l) == rot]
             for cl in _table_clusters(pool):
