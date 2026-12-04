@@ -427,7 +427,7 @@ def font_archive(pl: dict) -> pymupdf.Archive:
     chars = set("0123456789 .,-–—()[]%")
     for rows in pl.values():
         for r in rows:
-            chars.update(plain(r["html"]))
+            chars.update(plain(r["html"]) if not r.get("hidden") else plain(r["seg"]["text"]))
     d = tempfile.mkdtemp(prefix="tlfont")
     for name in ("NotoSansKR-Regular.ttf", "NotoSansKR-Bold.ttf"):
         opt = subset.Options()
@@ -466,12 +466,16 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
         for r in rows:
             s = r["seg"]
             if r.get("hidden"):  # 번역 안 한 인식 글: 보이지 않는 글자 층
-                try:
-                    page.insert_textbox(r["room"], plain(s["text"]), fontsize=max(3, s["size"] * 0.8),
-                                        fontname="tlh", fontfile=os.path.join(arch.tl_dir, "NotoSansKR-Regular.ttf"),
-                                        render_mode=3, rotate=page.rotation and (360 - page.rotation) % 360 or 0)
-                except Exception:  # noqa: BLE001
-                    pass
+                fs = max(3.0, s["size"] * 0.9)
+                for _ in range(6):  # 칸에 다 들어갈 때까지 글자를 줄인다(넘치면 아무것도 쓰지 않으므로)
+                    try:
+                        rc = page.insert_textbox(r["room"], plain(s["text"]), fontsize=fs, fontname="tlh",
+                                                 fontfile=os.path.join(arch.tl_dir, "NotoSansKR-Regular.ttf"), render_mode=3)
+                    except Exception:  # noqa: BLE001
+                        break
+                    if rc >= 0:
+                        break
+                    fs *= 0.8
                 continue
             if s.get("ocr"):  # 그림 위 글자: 바탕색으로 덮고 그 위에 쓴다
                 rc = (pymupdf.Rect(s["bbox"]) + (-1.2, -0.8, 1.2, 1.2)) & page.cropbox

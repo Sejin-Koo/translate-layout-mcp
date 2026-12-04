@@ -69,18 +69,48 @@ def _colors(pix: pymupdf.Pixmap, box) -> tuple[str, str]:
             border.append(pix.pixel(*p)[:3])
     bg = tuple(statistics.median(c[k] for c in border) for k in range(3))
     inner = []
-    for i in range(1, 15):
-        for j in range(1, 7):
-            x = int(x0 + (x1 - x0) * i / 15)
-            y = int(y0 + (y1 - y0) * j / 7)
+    for i in range(1, 40):
+        for j in range(1, 12):
+            x = int(x0 + (x1 - x0) * i / 40)
+            y = int(y0 + (y1 - y0) * j / 12)
             inner.append(pix.pixel(x, y)[:3])
     dist = lambda c: sum((c[k] - bg[k]) ** 2 for k in range(3))
     inner.sort(key=dist, reverse=True)
-    top = inner[:max(3, len(inner) // 10)]
+    top = inner[:max(3, len(inner) // 25)]
     fg = tuple(statistics.median(c[k] for c in top) for k in range(3))
     if dist(fg) < 1500:  # 글자가 거의 안 보이면 검정
         fg = (0, 0, 0) if sum(bg) > 380 else (255, 255, 255)
     return _hex(bg), _hex(fg)
+
+
+def _split_columns(lines):
+    """한 줄로 읽힌 글이 단 사이를 건너뛰면(낱말 사이가 글자 높이의 2배 넘게 벌어짐) 나눈다 — 2단 스캔에서 구글이 좌우 단을 한 줄로 묶는 경우."""
+    out = []
+    for l in lines:
+        ws = [w for w in (l.get("words") or []) if w.get("bbox")]
+        if len(ws) < 2:
+            out.append(l)
+            continue
+        ws.sort(key=lambda w: w["bbox"]["x0"])
+        h = statistics.median(w["bbox"]["y1"] - w["bbox"]["y0"] for w in ws) or 1
+        gaps = [ws[i + 1]["bbox"]["x0"] - ws[i]["bbox"]["x1"] for i in range(len(ws) - 1)]
+        cut = max(0.6 * h, 2.5 * max(1, statistics.median(gaps)))  # 보통 낱말 사이는 글자 높이의 0.5배 미만(실측 99%)
+        chunks, cur = [], [ws[0]]
+        for w in ws[1:]:
+            if w["bbox"]["x0"] - cur[-1]["bbox"]["x1"] > cut:
+                chunks.append(cur)
+                cur = []
+            cur.append(w)
+        chunks.append(cur)
+        if len(chunks) == 1:
+            out.append(l)
+            continue
+        for ci, c in enumerate(chunks):
+            bb = {"x0": min(w["bbox"]["x0"] for w in c), "y0": min(w["bbox"]["y0"] for w in c),
+                  "x1": max(w["bbox"]["x1"] for w in c), "y1": max(w["bbox"]["y1"] for w in c)}
+            out.append({"bbox": bb, "text": "".join(w["text"] + (" " if w.get("sp", True) else "") for w in c).strip(), "conf": round(statistics.mean(w.get("conf") or 0 for w in c)),
+                        "para": f"{l.get('para')}.{ci}", "words": c})
+    return out
 
 
 def _group(lines, sparse):
@@ -90,7 +120,7 @@ def _group(lines, sparse):
         b = l["bbox"]
         h = b["y1"] - b["y0"]
         hit = None
-        for g in reversed(out[-8:]):
+        for g in reversed(out):
             gb = g["box"]
             last = g["lines"][-1]["bbox"]
             ov = min(gb[2], b["x1"]) - max(gb[0], b["x0"])
@@ -112,7 +142,8 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
     W = layout.get("width") or pix.width
     sx = clip.width / W
     sy = clip.height / (layout.get("height") or pix.height)
-    lines = [l for l in layout.get("lines") or [] if l.get("text") and LETTER.search(l["text"]) and (l.get("conf") or 0) >= 40]
+    lines = _split_columns([l for l in layout.get("lines") or [] if l.get("text") and LETTER.search(l["text"]) and (l.get("conf") or 0) >= 40])
+    lines.sort(key=lambda l: (str(l.get("para")), l["bbox"]["y0"]))
     segs, n = [], start_n
     der = page.derotation_matrix
     for g in _group(lines, sparse):
@@ -143,6 +174,13 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
                      "bbox": [round(v, 2) for v in r], "size": size, "color": fg, "bold": False, "italic": False,
                      "lh": lh if lh and 1.0 <= lh <= 2.5 else None, "align": align, "colors": {}, "text": text,
                      "chars": len(text), "ocr": {"bg": bg, "conf": conf, "engine": layout.get("engine")}})
+    # 한 줄짜리 덩어리는 줄 상자 높이(괄호·밑으로 내린 글자 포함)로 크기를 재 들쭉날쭉하다 → 본문 크기와 비슷하면 본문 크기로 맞춘다
+    multi = sorted(x["size"] for x in segs if "\n" in x["text"] or x["lh"])
+    if multi and not sparse:
+        body = multi[len(multi) // 2]
+        for x in segs:
+            if not x["lh"] and 0.75 * body <= x["size"] <= 1.35 * body:
+                x["size"] = body
     return segs
 
 
