@@ -370,12 +370,24 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
     return segs
 
 
+IMG_MAX = 3_000_000  # 웹 읽기 서버로 보내는 그림 바이트 상한 — base64(×1.33)+JSON이 Vercel 요청 상한 4.5MB 안에 들게
+
+
 def _render(page, clip, dpi=DPI):
-    pix = page.get_pixmap(dpi=dpi, clip=clip)
-    png = pix.tobytes("png")
-    if len(png) > 3_500_000:  # 사진 스캔은 JPEG로(전송 상한)
-        png = pix.tobytes("jpeg", jpg_quality=85)
-    return pix, png
+    """쪽(또는 영역) 그림. PNG가 크면 JPEG 품질을 낮추고, 그래도 크면 해상도를 낮춘다.
+    1.3.2(2026-12-04): 잡티가 많은 스캔 쪽은 JPEG 85에서도 3.5MB를 넘어 요청이 413으로 실패했다(시험 표 쪽) — 상한을 base64 기준으로 맞춤.
+    돌려준 pix 크기로 좌표를 환산하므로 해상도를 낮춰도 위치는 맞다."""
+    img = b""
+    for d in (dpi, 160, 130, 100):
+        pix = page.get_pixmap(dpi=d, clip=clip)
+        img = pix.tobytes("png")
+        if len(img) <= IMG_MAX:
+            return pix, img
+        for q in (85, 72, 60):
+            img = pix.tobytes("jpeg", jpg_quality=q)
+            if len(img) <= IMG_MAX:
+                return pix, img
+    return pix, img
 
 
 def run(doc, jobs, caller="", langs=None, workers=6):
