@@ -89,7 +89,9 @@ def _colors(pix: pymupdf.Pixmap, box) -> tuple[str, str]:
 
 
 def _split_columns(lines):
-    """한 줄로 읽힌 글이 단 사이를 건너뛰면(낱말 사이가 글자 높이의 2배 넘게 벌어짐) 나눈다 — 2단 스캔에서 구글이 좌우 단을 한 줄로 묶는 경우."""
+    """한 줄로 읽힌 글이 단 사이를 건너뛰면(낱말 사이가 글자 높이보다 넓게 벌어짐) 나눈다 — 2단 스캔에서 구글이 좌우 단을 한 줄로 묶는 경우.
+    기준(1.3.1, 2026-12-04): 0.6×글자 높이였을 때 양쪽 맞춤 한글 본문의 넓은 낱말 사이(0.6~0.9배)까지 잘라 한 문장이 여러 덩어리로 나뉨
+    (한국어 스캔 2쪽에서 구글 줄 12·8개). 1.0배로 넓히면 같은 시험 3쪽(한국어 2·영어 1)에서 단 합침 0, 쪼갠 줄 0~1개."""
     out = []
     for l in lines:
         ws = [w for w in (l.get("words") or []) if w.get("bbox")]
@@ -99,7 +101,7 @@ def _split_columns(lines):
         ws.sort(key=lambda w: w["bbox"]["x0"])
         h = statistics.median(w["bbox"]["y1"] - w["bbox"]["y0"] for w in ws) or 1
         gaps = [ws[i + 1]["bbox"]["x0"] - ws[i]["bbox"]["x1"] for i in range(len(ws) - 1)]
-        cut = max(0.6 * h, 2.5 * max(1, statistics.median(gaps)))  # 보통 낱말 사이는 글자 높이의 0.5배 미만(실측 99%)
+        cut = max(1.0 * h, 2.5 * max(1, statistics.median(gaps)))  # 양쪽 맞춤 본문의 낱말 사이는 글자 높이의 0.9배까지(2026-12-04 실측), 단 사이는 1.5배 이상
         chunks, cur = [], [ws[0]]
         for w in ws[1:]:
             if w["bbox"]["x0"] - cur[-1]["bbox"]["x1"] > cut:
