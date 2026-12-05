@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.5.7"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.6.0"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -379,6 +379,7 @@ def _ocr_summary(ex):
             k = ("스캔 쪽" if i.get("kind") == "scan_text" else "그림") + "·" + ("구글" if i["engine"] == "google" else "무료")
             eng[k] = eng.get(k, 0) + 1
     return {"recognized": eng, "segments": sum(i.get("segments") or 0 for i in info),
+            "table_pages": sorted({i["page"] for i in info if i.get("table_cells")}) or None,
             "errors": [i for i in info if i.get("error")][:5] or None,
             "not_done_pages": ex.get("ocr_not_done_pages") or None,
             "figures_found": ex.get("figures"),

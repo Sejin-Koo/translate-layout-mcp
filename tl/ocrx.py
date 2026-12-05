@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import re
+import time
 import ssl
 import statistics
 import urllib.request
@@ -540,6 +541,9 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
         lines = _split_columns([l for l in layout.get("lines") or [] if l.get("text", "").strip() and (l.get("conf") or 0) >= 40])
         return _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n)
     allr = [l for l in layout.get("lines") or [] if l.get("text", "").strip() and (l.get("conf") or 0) >= 40]
+    if layout.get("_az"):  # 1.6.0: Azure가 준 표 칸 영역으로 낱말을 칸마다 나눈다(구조는 Azure, 글자·위치는 구글)
+        from . import azlayout
+        allr = [l for l in azlayout.assign(allr, layout["_az"], pix.width / W) if l.get("text", "").strip()]
     raw = [l for l in allr if LETTER.search(l["text"])]
     segs, n = [], start_n
     der = page.derotation_matrix
@@ -551,8 +555,10 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
     for rot in sorted({int(l.get("rot") or 0) % 360 for l in raw}):
         fl = [_to_frame(l, rot) for l in raw if int(l.get("rot") or 0) % 360 == rot]
         sup = [_to_frame(l, rot) for l in allr if not LETTER.search(l["text"]) and int(l.get("rot") or 0) % 360 == rot]
-        fl = _split_gutters(_split_columns(_join_frags(fl)), sup)
+        cl = [l for l in fl if l.get("cell")]  # 칸이 정해진 줄은 자체 나누기·잇기를 거치지 않는다
+        fl = _split_gutters(_split_columns(_join_frags([l for l in fl if not l.get("cell")])), sup)
         fl.sort(key=lambda l: (str(l.get("para")), l["bbox"]["y0"]))
+        fl += cl
         segs, n = _segs_rot(page, pno, layout, clip, pix, kind, fl, rot, segs, n, W, Hh, sx, sy, der, sup, arr)
     segs = _norm_sizes(segs, False)
     _mark_bold(segs)
@@ -664,8 +670,22 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
     """가로쓰기 좌표로 돌린 줄(lines)을 덩어리로 묶어 쪽 좌표 덩어리를 만든다(rot = 그림 안 글 방향)."""
     sparse = False
     Wf = Hh if rot in (90, 270) else W
-    groups = _group(lines, sparse, Wf, sup)
-    rest = _attach_numbers(groups, sup or [], Wf)
+    cells: dict = {}
+    for l in lines:
+        if l.get("cell"):
+            cells.setdefault(l["cell"], []).append(l)
+    for l in sup or []:  # 글이 있는 칸 안의 숫자뿐인 줄('2025' 끝줄 등)은 그 칸 글의 일부
+        if l.get("cell") in cells:
+            cells[l["cell"]].append(l)
+    groups = _group([l for l in lines if not l.get("cell")], sparse, Wf, [l for l in (sup or []) if not l.get("cell")])
+    rest = _attach_numbers(groups, [l for l in (sup or []) if not l.get("cell")], Wf)
+    rest += [l for l in (sup or []) if l.get("cell") and l["cell"] not in cells]
+    for cid, ls in cells.items():
+        hh = sorted(l["bbox"]["y1"] - l["bbox"]["y0"] for l in ls)[len(ls) // 2] or 1
+        ls.sort(key=lambda l: (round(((l["bbox"]["y0"] + l["bbox"]["y1"]) / 2) / (0.6 * hh)), l["bbox"]["x0"]))
+        groups.append({"para": "az" + cid, "lines": ls, "cell": cid,
+                       "box": [min(l["bbox"]["x0"] for l in ls), min(l["bbox"]["y0"] for l in ls),
+                               max(l["bbox"]["x1"] for l in ls), max(l["bbox"]["y1"] for l in ls)]})
     # 1.4.0: 좁은 덩어리(표 칸)는 오른쪽·아래로 비어 있는 만큼 자리를 넓힌다 — 번역문이 길어도 칸 안에서 덜 줄어들게.
     # 글자는 그림에서 화소만 지우므로(clean_images) 빈 바탕 위에 써도 된다. 칸 테두리·옆 칸 글자 앞에서 멈춘다.
     view = None
@@ -690,7 +710,8 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
         return r
     ssz = sx if rot in (90, 270) else sy  # 가로쓰기 좌표의 '높이' 방향 축척
     for g in groups:
-        g["lines"].sort(key=lambda l: l["bbox"]["y0"])
+        if not g.get("cell"):
+            g["lines"].sort(key=lambda l: l["bbox"]["y0"])
         if not any(LETTER.search(l["text"]) for l in g["lines"]):
             continue
         fb = g["box"]
@@ -849,6 +870,10 @@ def _strip_text(doc, pnos):
     return sdoc
 
 
+# 표 칸 경계(Azure)를 한 번의 인식 실행에서 새로 부르는 시간 한도(초) — 넘으면 남은 쪽은 자체 묶기(함수 실행 시간 보호)
+AZ_RUN_SEC = float(os.environ.get("AZ_RUN_SEC") or 60)
+
+
 def run(doc, jobs, caller="", langs=None, workers=8, start=None):
     """jobs: [(pno, clip(표시 좌표) | None, kind, sparse, engine)] → (덩어리 목록, 쪽별 사용 엔진·오류)"""
     # 그림 속 글자는 쪽의 글자 층을 지운 사본에서 그림만 그려 인식한다(1.5.4, 2026-12-05). 그 전에는 그림 위에 얹힌 본문 글자(발표 자료의
@@ -861,6 +886,8 @@ def run(doc, jobs, caller="", langs=None, workers=8, start=None):
         except Exception:  # noqa: BLE001
             sdoc = None
 
+    t_run = time.time()
+
     def one(job):
         pno, clip, kind, sparse, engine = job
         page = doc[pno]
@@ -870,6 +897,15 @@ def run(doc, jobs, caller="", langs=None, workers=8, start=None):
             lay = call_ocr(png, engine=engine, sparse=sparse, langs=langs, caller=caller)
         except Exception as e:  # noqa: BLE001
             return job, None, None, str(e)[:200]
+        if kind == "scan_text" and not sparse:
+            try:
+                from . import azlayout
+                if azlayout.configured() and time.time() - t_run < AZ_RUN_SEC and azlayout.table_like(lay.get("lines") or []):
+                    cs = azlayout.cells(png, "image/png" if png[:4] == b"\x89PNG" else "image/jpeg")
+                    if cs:
+                        lay["_az"] = cs
+            except Exception:  # noqa: BLE001
+                pass
         return job, lay, pix, None
 
     out, info = [], []
@@ -899,5 +935,6 @@ def run(doc, jobs, caller="", langs=None, workers=8, start=None):
                     keep.append(sg)
             segs = keep
         out += segs
-        info.append({"page": pno + 1, "kind": kind, "engine": lay.get("engine"), "conf": lay.get("conf"), "segments": len(segs)})
+        info.append({"page": pno + 1, "kind": kind, "engine": lay.get("engine"), "conf": lay.get("conf"), "segments": len(segs),
+                     **({"table_cells": len(lay["_az"])} if lay.get("_az") else {})})
     return out, info
