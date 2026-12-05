@@ -91,6 +91,26 @@ def ink(a: np.ndarray, box, bg, fg) -> float:
     return float((t > 0.5).mean())
 
 
+def thick(a: np.ndarray, box) -> float:
+    """글자 획의 평균 두께(화소) — 2 × 글자 넓이 ÷ 글자 둘레 화소 수. 글자 모양(가로획이 긴 한글 등)에 덜 흔들린다.
+    글자와 바탕 대비가 약하거나 글자 화소가 적으면 0."""
+    x0, y0, x1, y1 = _clip(a, *box)
+    blk = a[y0:y1, x0:x1]
+    if blk.shape[0] < 4 or blk.shape[1] < 4:
+        return 0.0
+    g = blk[:, :, :3].astype(float).mean(axis=2)
+    bg, fg = float(np.median(g)), float(np.percentile(g, 2))
+    if abs(bg - fg) < 40:
+        return 0.0
+    on = (g < (bg + fg) / 2) if fg < bg else (g > (bg + fg) / 2)
+    n = int(on.sum())
+    if n < 30:
+        return 0.0
+    p = np.pad(on, 1)
+    inner = p[1:-1, 1:-1] & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+    return 2.0 * n / max(1, n - int(inner.sum()))
+
+
 def stroke(a: np.ndarray, box, bg, fg) -> float:
     """획 굵기 ÷ 글자 높이 — 가로로 이어진 글자 화소 길이의 중앙값. 굵은 글자는 1.4배 안팎 커진다."""
     x0, y0, x1, y1 = _clip(a, *box)

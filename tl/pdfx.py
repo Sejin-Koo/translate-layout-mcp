@@ -491,7 +491,9 @@ def fit_ocr(doc, pl: dict, arch) -> None:
     ② 도형 안 글은 위아래 가운데로 옮긴다. 결과는 row의 css·room·scale·spare에 반영."""
     scratch = pymupdf.open()
     for pno, rows in pl.items():
-        rs = [r for r in rows if not r.get("hidden") and r["seg"].get("ocr", {}).get("room")]
+        # 1.5.7: 자리(room)를 따로 잡지 않은 인식 글(스캔 본문 문단)도 함께 맞춘다 — 한 문단이 줄 묶음 여러 개로 나뉜 스캔 쪽에서
+        # 묶음마다 따로 줄어 글자 크기가 0.4~0.96배로 들쭉날쭉했다(한→영처럼 번역문이 길어질 때).
+        rs = [r for r in rows if not r.get("hidden") and r["seg"].get("ocr")]
         if not rs:
             continue
         cb = doc[pno].cropbox
@@ -508,12 +510,19 @@ def fit_ocr(doc, pl: dict, arch) -> None:
         for r in rs:
             groups.setdefault((r["seg"]["kind"], r["seg"]["size"]), []).append(r)
         drop = set()
-        for g in groups.values():
+        targets: dict = {}
+        for g in sorted(groups.values(), key=lambda g: -g[0]["seg"]["size"]):
             ok = sorted(r["scale"] for r in g if r["spare"] >= 0 and not r.get("same"))
             if not ok or len([r for r in g if not r.get("same")]) + (1 if any(r.get("same") for r in g) else 0) < 2:
                 drop |= {id(r) for r in g if r.get("same")}
                 continue
             target = max(ok[0], 0.85 * ok[len(ok) // 2])  # 한두 칸만 유난히 좁으면 그 칸만 더 줄인다
+            # 1.5.7: 원래 더 큰 글 묶음(3개 이상 — 본문)이 줄어든 크기보다 더 크게 남지 않게 한다(작은 글씨 단이 본문보다 커지는 역전 방지)
+            cap = min((sz2 * t2 for (k2, sz2), t2 in targets.items() if k2 == g[0]["seg"]["kind"] and sz2 > g[0]["seg"]["size"]), default=None)
+            if cap is not None and g[0]["seg"]["size"] * target > cap:
+                target = cap / g[0]["seg"]["size"]
+            if len(g) >= 3:
+                targets[(g[0]["seg"]["kind"], g[0]["seg"]["size"])] = target
             for r in g:
                 if r.get("same"):
                     if target >= 0.9:  # 이웃이 거의 안 줄었으면 원래 그림 글 그대로
