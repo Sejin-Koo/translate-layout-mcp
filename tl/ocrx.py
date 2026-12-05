@@ -261,6 +261,16 @@ def _cont(upl, lowl) -> bool:
     return uw + 0.3 * (up["y1"] - up["y0"]) + fw > 0.97 * lw
 
 
+def _gap_cap(upl, lowl) -> float:
+    """좁은 칸에서 위아래 두 줄을 한 칸으로 볼 줄 사이 한도(글자 높이 배수). 보통 0.75. 괄호가 줄을 넘어 이어지면
+    ('MOST-ABLE (oral' / 'semaglutide)', 'Exenatide-PD' / '(exenatide)') 같은 칸이 확실하므로 1.0까지(1.5.6) —
+    한도만 1.0으로 넓히면 줄 간격이 넓은 표에서 다른 행의 칸이 합쳐졌다(시험 6쪽에서 6칸)."""
+    u, lo = upl["text"].strip(), lowl["text"].strip()
+    if u.count("(") > u.count(")") or (lo.startswith("(") and lo.endswith(")")):
+        return 1.0
+    return 0.75
+
+
 def _row_mate(l, sup):
     """이 줄과 같은 높이의 오른쪽에 있는 숫자뿐인 줄(표의 같은 행 숫자 칸) — 없으면 None."""
     b = l["bbox"]
@@ -301,7 +311,7 @@ def _group(lines, sparse, wf=None, sup=None):
                 break
             narrow = wf and max(gb[2] - gb[0], b["x1"] - b["x0"]) < 0.4 * wf
             if (not sparse and narrow and ov > 0 and abs(b["x0"] - last["x0"]) < 0.6 * h
-                    and -0.3 * h < gap < 0.75 * h and _cont(g["lines"][-1], l)):
+                    and -0.3 * h < gap < _gap_cap(g["lines"][-1], l) * h and _cont(g["lines"][-1], l)):
                 hit = g
                 break
         if hit is None:
@@ -325,7 +335,9 @@ def _group(lines, sparse, wf=None, sup=None):
                 h = min(l["bbox"]["y1"] - l["bbox"]["y0"] for l in a["lines"] + b["lines"])
                 gap = B[1] - A[3]
                 if (max(A[2] - A[0], B[2] - B[0]) < 0.4 * wf and min(A[2], B[2]) - max(A[0], B[0]) > 0
-                        and abs(A[0] - B[0]) < 0.6 * h and -0.3 * h < gap < 0.75 * h
+                        and abs(A[0] - B[0]) < 0.6 * h
+                        and -0.3 * h < gap < _gap_cap(max(a["lines"], key=lambda l: l["bbox"]["y1"]),
+                                                      min(b["lines"], key=lambda l: l["bbox"]["y0"])) * h
                         and not _rows_apart(max(a["lines"], key=lambda l: l["bbox"]["y1"]),
                                             min(b["lines"], key=lambda l: l["bbox"]["y0"]), sup)
                         and _cont(max(a["lines"], key=lambda l: l["bbox"]["y1"]),
@@ -695,7 +707,7 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
             xb, yb = to_idx(fb[2], fb[3])
             bgc = np.array([int(bg[i:i + 2], 16) for i in (1, 3, 5)], float)
             hpx = statistics.median((to_idx(0, l["bbox"]["y1"])[1] - to_idx(0, l["bbox"]["y0"])[1]) for l in g["lines"])
-            right = _free_dir(af, (xa, ya, xb, yb), bgc, busy, 0.8 * (xb - xa) + 4 * hpx, skip=1)
+            right = _free_dir(af, (xa, ya, xb, yb), bgc, busy, 1.5 * (xb - xa) + 8 * hpx, skip=0.15 * hpx + 1)  # 1.5.6: 끝 글자 번짐에 막혀 0이 되던 칸, 짧은 항목 이름 칸
             down = _free_dir(af, (xa, ya, xb + 0.6 * right, yb), bgc, busy, 6 * hpx, skip=0.35 * hpx + 1, down=True)
             e_r = max(0.0, 0.75 * right - 0.3 * hpx)
             e_d = max(0.0, 0.8 * down - 0.4 * hpx)
