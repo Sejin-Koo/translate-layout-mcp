@@ -764,13 +764,41 @@ def _render(page, clip, dpi=DPI):
     return pix, img
 
 
+def _strip_text(doc, pnos):
+    """글자 층을 지운 사본(그림·선은 그대로). 그림 속 글자 인식용."""
+    sdoc = pymupdf.open(stream=doc.tobytes(), filetype="pdf")
+    for pno in pnos:
+        page = sdoc[pno]
+        n = 0
+        for b in page.get_text("dict")["blocks"]:
+            if b.get("type") != 0:
+                continue
+            for l in b["lines"]:
+                if any(sp["text"].strip() for sp in l["spans"]):
+                    page.add_redact_annot(pymupdf.Rect(l["bbox"]), fill=False)
+                    n += 1
+        if n:
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+    return sdoc
+
+
 def run(doc, jobs, caller="", langs=None, workers=8, start=None):
     """jobs: [(pno, clip(표시 좌표) | None, kind, sparse, engine)] → (덩어리 목록, 쪽별 사용 엔진·오류)"""
+    # 그림 속 글자는 쪽의 글자 층을 지운 사본에서 그림만 그려 인식한다(1.5.4, 2026-12-05). 그 전에는 그림 위에 얹힌 본문 글자(발표 자료의
+    # 사진·바탕 위 글)까지 다시 읽어, 같은 글이 본문 덩어리와 그림 덩어리로 두 번 번역돼 겹쳐 찍혔다(65쪽 발표 자료 7·22쪽).
+    sdoc = None
+    fig_pages = sorted({j[0] for j in jobs if j[2] == "figure_text"})
+    if fig_pages:
+        try:
+            sdoc = _strip_text(doc, fig_pages)
+        except Exception:  # noqa: BLE001
+            sdoc = None
+
     def one(job):
         pno, clip, kind, sparse, engine = job
         page = doc[pno]
         clip = clip or page.rect
-        pix, png = _render(page, clip)
+        pix, png = _render((sdoc[pno] if sdoc is not None and kind == "figure_text" else page), clip)
         try:
             lay = call_ocr(png, engine=engine, sparse=sparse, langs=langs, caller=caller)
         except Exception as e:  # noqa: BLE001
@@ -781,6 +809,7 @@ def run(doc, jobs, caller="", langs=None, workers=8, start=None):
     with ThreadPoolExecutor(max_workers=workers) as ex:
         results = list(ex.map(one, jobs))
     counters: dict[int, int] = dict(start or {})
+    seen: dict[int, list] = {}
     for (pno, clip, kind, sparse, engine), lay, pix, err in results:
         page = doc[pno]
         if err:
@@ -788,6 +817,20 @@ def run(doc, jobs, caller="", langs=None, workers=8, start=None):
             continue
         segs = segments_from(page, pno, lay, clip or page.rect, pix, kind, sparse, counters.get(pno, 0))
         counters[pno] = counters.get(pno, 0) + len(segs)
+        if kind == "figure_text":  # 겹쳐 놓인 그림(마스크·겹친 층)에서 같은 자리의 글을 두 번 읽은 것은 하나만 남긴다(1.5.4)
+            keep = []
+            for sg in segs:
+                r = pymupdf.Rect(sg["bbox"])
+                dup = False
+                for o in seen.setdefault(pno, []):
+                    ia = (r & o).get_area() if r.intersects(o) else 0
+                    if ia > 0.5 * min(r.get_area(), o.get_area()):
+                        dup = True
+                        break
+                if not dup:
+                    seen[pno].append(r)
+                    keep.append(sg)
+            segs = keep
         out += segs
         info.append({"page": pno + 1, "kind": kind, "engine": lay.get("engine"), "conf": lay.get("conf"), "segments": len(segs)})
     return out, info

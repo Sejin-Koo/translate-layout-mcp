@@ -316,6 +316,13 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
     # 65쪽 발표 자료에서 쪽마다 깔린 바탕 그림 때문에 인식 작업이 381건이 돼 한 번에 끝나지 않았다.
     fig_skip = sum(1 for _, _, dg in fig_jobs if dg and len(fig_pages.get(dg, ())) >= FIG_REPEAT)
     fig_jobs = [(pno, rd) for pno, rd, dg in fig_jobs if not (dg and len(fig_pages.get(dg, ())) >= FIG_REPEAT)]
+    # 다른 그림 안에 거의 다 들어가는 그림(겹친 층·마스크)은 큰 쪽만 인식한다(1.5.4)
+    kept = []
+    for pno, rd in sorted(fig_jobs, key=lambda j: (j[0], -j[1].get_area())):
+        if any(q == pno and (rd & r).get_area() > 0.9 * rd.get_area() for q, r in kept if rd.intersects(r)):
+            continue
+        kept.append((pno, rd))
+    fig_jobs = sorted(kept, key=lambda j: (j[0], j[1].y0, j[1].x0))
     ocr_info, left = [], []
     if ocr:
         from . import ocrx
