@@ -261,7 +261,26 @@ def _cont(upl, lowl) -> bool:
     return uw + 0.3 * (up["y1"] - up["y0"]) + fw > 0.97 * lw
 
 
-def _group(lines, sparse, wf=None):
+def _row_mate(l, sup):
+    """이 줄과 같은 높이의 오른쪽에 있는 숫자뿐인 줄(표의 같은 행 숫자 칸) — 없으면 None."""
+    b = l["bbox"]
+    for s in sup or []:
+        sb = s["bbox"]
+        if sb["x0"] >= b["x1"] and b["y0"] <= (sb["y0"] + sb["y1"]) / 2 <= b["y1"]:
+            return s
+    return None
+
+
+def _rows_apart(upl, lowl, sup) -> bool:
+    """두 줄이 표의 서로 다른 행인가 — 각 줄 오른쪽에 저마다 다른 숫자 칸이 있다(1.5.5, 2026-12-05).
+    행 사이에 선이 없는 재무표의 항목 이름('현금 등*' / '매출채권' / '재고자산' …)이 왼쪽이 맞고 줄 간격이 일정해 한 문단으로 묶였다."""
+    if not sup:
+        return False
+    a, c = _row_mate(upl, sup), _row_mate(lowl, sup)
+    return a is not None and c is not None and a is not c
+
+
+def _group(lines, sparse, wf=None, sup=None):
     """줄 → 덩어리: 같은 문단 번호이고 위아래로 붙어 있으며 가로로 겹치는 줄끼리.
     1.4.0: 표 칸처럼 좁은 줄은 문단 번호가 달라도 바로 아래에 왼쪽을 맞춰 붙어 있으면(줄 사이 글자 높이의 0.75배 미만) 같은 칸으로 묶는다
     — 구글은 칸 안의 두 줄('MOST-ABLE (경구' / '세마글루타이드)')을 다른 문단으로 주는 일이 많다."""
@@ -275,6 +294,8 @@ def _group(lines, sparse, wf=None):
             last = g["lines"][-1]["bbox"]
             ov = min(gb[2], b["x1"]) - max(gb[0], b["x0"])
             gap = b["y0"] - last["y1"]
+            if _rows_apart(g["lines"][-1], l, sup):
+                continue
             if g["para"] == l.get("para") and ov > 0 and -0.3 * h < gap < (0.9 if sparse else 1.2) * h:
                 hit = g
                 break
@@ -305,6 +326,8 @@ def _group(lines, sparse, wf=None):
                 gap = B[1] - A[3]
                 if (max(A[2] - A[0], B[2] - B[0]) < 0.4 * wf and min(A[2], B[2]) - max(A[0], B[0]) > 0
                         and abs(A[0] - B[0]) < 0.6 * h and -0.3 * h < gap < 0.75 * h
+                        and not _rows_apart(max(a["lines"], key=lambda l: l["bbox"]["y1"]),
+                                            min(b["lines"], key=lambda l: l["bbox"]["y0"]), sup)
                         and _cont(max(a["lines"], key=lambda l: l["bbox"]["y1"]),
                                   min(b["lines"], key=lambda l: l["bbox"]["y0"]))):
                     a["lines"] += b["lines"]
@@ -583,6 +606,12 @@ def _attach_numbers(groups, sup, wf=None):
     for sl in sup:
         b = sl["bbox"]
         best = None
+        hh = b["y1"] - b["y0"]
+        col = [o for o in sup if o is not sl and (abs(o["bbox"]["x1"] - b["x1"]) < 0.5 * hh or abs(o["bbox"]["x0"] - b["x0"]) < 0.5 * hh)
+               and (o["bbox"]["y0"] >= b["y1"] or o["bbox"]["y1"] <= b["y0"])]
+        if len(col) >= 2:  # 숫자 열의 한 칸(재무표 금액)이다 — 머리칸('3Q말 '26') 아래 첫 금액이 머리칸에 붙던 것(1.5.5)
+            left.append(sl)
+            continue
         for g in groups:
             last = max(g["lines"], key=lambda l: l["bbox"]["y1"])
             lb = last["bbox"]
@@ -605,7 +634,7 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
     """가로쓰기 좌표로 돌린 줄(lines)을 덩어리로 묶어 쪽 좌표 덩어리를 만든다(rot = 그림 안 글 방향)."""
     sparse = False
     Wf = Hh if rot in (90, 270) else W
-    groups = _group(lines, sparse, Wf)
+    groups = _group(lines, sparse, Wf, sup)
     rest = _attach_numbers(groups, sup or [], Wf)
     # 1.4.0: 좁은 덩어리(표 칸)는 오른쪽·아래로 비어 있는 만큼 자리를 넓힌다 — 번역문이 길어도 칸 안에서 덜 줄어들게.
     # 글자는 그림에서 화소만 지우므로(clean_images) 빈 바탕 위에 써도 된다. 칸 테두리·옆 칸 글자 앞에서 멈춘다.
