@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.5.2"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.5.3"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -586,6 +586,9 @@ def t_build(a):
         last = sel[-1]
         stg = [x for x in (m.get("stg") or []) if x[0] != first] + [[first, last]]
         m["stg"] = sorted(stg)
+        sq = {str(k): v for k, v in (m.get("stg_seq") or {}).items() if int(k) in {x[0] for x in stg}}
+        sq[str(first)] = max(sq.values(), default=0) + 1  # 나중에 쌓은 묶음이 겹치는 쪽을 덮어쓴다(1.5.3)
+        m["stg_seq"] = sq
         m["stg_fmts"] = sorted(set(m.get("stg_fmts") or []) | set(fmts))
         _touch(doc_id, m)
         done = sum(b - a + 1 for a, b in m["stg"])
@@ -656,25 +659,44 @@ def _merge(doc_id, m, segs, tr, fmts, stem, lang, a):
     if not parts:
         raise ValueError("쌓아 둔 쪽 묶음이 없습니다 — doc_build(pages, stage=true)로 먼저 만드세요")
     covered = sorted({p for a0, b0 in parts for p in range(a0, b0 + 1)})
+    # 쪽마다 어느 묶음의 몇 번째 쪽을 쓸지: 묶음 범위가 겹치면(예: 1-50 뒤에 41-50을 고쳐 다시 쌓음) 나중에 쌓은 묶음을 쓴다(1.5.3).
+    # 그 전에는 묶음을 그대로 이어 붙여 65쪽 문서가 75쪽으로 나왔다.
+    sq = m.get("stg_seq") or {}
+    pick = {}
+    for a0, b0 in sorted(parts, key=lambda x: (sq.get(str(x[0]), 0), x[0])):
+        for p in range(a0, b0 + 1):
+            pick[p] = (a0, p - a0)
+    runs = []  # [묶음 시작쪽, 묶음 안 첫 위치, 끝 위치]
+    for p in covered:
+        a0, i = pick[p]
+        if runs and runs[-1][0] == a0 and runs[-1][2] == i - 1:
+            runs[-1][2] = i
+        else:
+            runs.append([a0, i, i])
     files, report, t0 = [], {}, time.time()
     pages = None
     for f in fmts:
         if f == "pdf":
             base = pymupdf.open()
-            for a0, _ in parts:
-                b = store.get_bytes(f"stg:{doc_id}:pdf:{a0:05d}")
-                if b is None:
-                    raise ValueError(f"{a0}쪽부터의 PDF 묶음이 없습니다 — stage를 formats에 pdf를 넣어 다시 만드세요")
-                base.insert_pdf(pymupdf.open(stream=b, filetype="pdf"))
+            srcs = {}
+            for a0, i0, i1 in runs:
+                if a0 not in srcs:
+                    b = store.get_bytes(f"stg:{doc_id}:pdf:{a0:05d}")
+                    if b is None:
+                        raise ValueError(f"{a0}쪽부터의 PDF 묶음이 없습니다 — stage를 formats에 pdf를 넣어 다시 만드세요")
+                    srcs[a0] = pymupdf.open(stream=b, filetype="pdf")
+                base.insert_pdf(srcs[a0], from_page=i0, to_page=i1)
             out = base.tobytes(garbage=3, deflate=True)
         elif f in ("docx", "pptx"):
             if pages is None:
-                pages = []
-                for a0, _ in parts:
-                    b = store.get_bytes(f"stg:{doc_id}:lay:{a0:05d}")
-                    if b is None:
-                        raise ValueError(f"{a0}쪽부터의 Word·PPT 묶음이 없습니다 — stage를 formats에 docx·pptx를 넣어 다시 만드세요")
-                    pages += officex.load_pages(b)
+                pages, lays = [], {}
+                for a0, i0, i1 in runs:
+                    if a0 not in lays:
+                        b = store.get_bytes(f"stg:{doc_id}:lay:{a0:05d}")
+                        if b is None:
+                            raise ValueError(f"{a0}쪽부터의 Word·PPT 묶음이 없습니다 — stage를 formats에 docx·pptx를 넣어 다시 만드세요")
+                        lays[a0] = officex.load_pages(b)
+                    pages += lays[a0][i0:i1 + 1]
             out = (officex.to_docx if f == "docx" else officex.to_pptx)(None, None, None, lang, pages=pages)
         else:
             raise ValueError("merge는 PDF 원본의 pdf·docx·pptx만 합칩니다")
