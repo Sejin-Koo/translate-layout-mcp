@@ -764,7 +764,7 @@ def _render(page, clip, dpi=DPI):
     return pix, img
 
 
-def run(doc, jobs, caller="", langs=None, workers=6):
+def run(doc, jobs, caller="", langs=None, workers=8, start=None):
     """jobs: [(pno, clip(표시 좌표) | None, kind, sparse, engine)] → (덩어리 목록, 쪽별 사용 엔진·오류)"""
     def one(job):
         pno, clip, kind, sparse, engine = job
@@ -780,7 +780,7 @@ def run(doc, jobs, caller="", langs=None, workers=6):
     out, info = [], []
     with ThreadPoolExecutor(max_workers=workers) as ex:
         results = list(ex.map(one, jobs))
-    counters: dict[int, int] = {}
+    counters: dict[int, int] = dict(start or {})
     for (pno, clip, kind, sparse, engine), lay, pix, err in results:
         page = doc[pno]
         if err:

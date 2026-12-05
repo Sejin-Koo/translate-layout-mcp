@@ -242,23 +242,27 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
     doc = open_doc(data)
     segs, pages, scanned = [], [], []
     fig_jobs = []
+    fig_pages: dict[str, set] = {}
     for pno, page in enumerate(doc):
         d = page.get_text("dict")
         pr = page.rect
         area = pr.width * pr.height
         pages.append({"no": pno + 1, "w": round(pr.width, 2), "h": round(pr.height, 2), "rotation": page.rotation})
-        img_rects = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()
-                     if pymupdf.Rect(i["bbox"]).get_area() > 0.02 * area]
+        infos = [i for i in page.get_image_info(hashes=True) if pymupdf.Rect(i["bbox"]).get_area() > 0.02 * area]
+        img_rects = [pymupdf.Rect(i["bbox"]) for i in infos]
         blocks = [b for b in d["blocks"] if b.get("type") == 0]
         all_lines = [l for b in blocks for l in b["lines"] if any(sp["text"].strip() for sp in l["spans"])]
         if not all_lines and img_rects:
             scanned.append(pno + 1)
         elif all_lines:
-            for r in img_rects:  # 글이 있는 쪽의 그림(도식·차트) — 쪽 넓이의 4% 이상
+            for i, r in zip(infos, img_rects):  # 글이 있는 쪽의 그림(도식·차트) — 쪽 넓이의 4% 이상
                 if r.get_area() > 0.04 * area:
                     rd = r * page.rotation_matrix
                     rd.normalize()
-                    fig_jobs.append((pno, rd))
+                    dg = (i.get("digest") or b"").hex()
+                    fig_jobs.append((pno, rd, dg))
+                    if dg:
+                        fig_pages.setdefault(dg, set()).add(pno)
         n = 0
         tab_blocks = [b for b in blocks if _table_like(b, page.cropbox)]
         # 표 영역: 서로 붙은 표 블록끼리 묶은 사각형(쪽 전체를 하나로 합치지 않는다 — 머리말·꼬리말이 끼면 쪽 전체가 표가 됨)
@@ -308,22 +312,52 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
         if s["kind"] == "body" and s["size"] >= 1.2 * med and s["chars"] < 400:
             s["kind"] = "heading"
     _mark_repeats(segs, len(pages))
-    ocr_info, ocr_left = [], []
+    # 여러 쪽(3쪽 이상)에 같은 그림이 되풀이되면 바탕·로고 같은 틀이라 글자 인식하지 않는다(1.5.1, 2026-12-05):
+    # 65쪽 발표 자료에서 쪽마다 깔린 바탕 그림 때문에 인식 작업이 381건이 돼 한 번에 끝나지 않았다.
+    fig_skip = sum(1 for _, _, dg in fig_jobs if dg and len(fig_pages.get(dg, ())) >= FIG_REPEAT)
+    fig_jobs = [(pno, rd) for pno, rd, dg in fig_jobs if not (dg and len(fig_pages.get(dg, ())) >= FIG_REPEAT)]
+    ocr_info, left = [], []
     if ocr:
         from . import ocrx
         if ocrx.configured():
-            cap = int(ocr.get("max_pages") or 60)
+            cap = int(ocr.get("max_pages") or OCR_CAP)
             jobs = [(p - 1, None, "scan_text", False, ocr.get("scan") or "auto") for p in scanned]
             if ocr.get("figures"):
                 jobs += [(pno, rd, "figure_text", True, ocr["figures"]) for pno, rd in fig_jobs]
-            ocr_left = [j[0] + 1 for j in jobs[cap:]]
+            left = jobs[cap:]
             more, ocr_info = ocrx.run(doc, jobs[:cap], caller=ocr.get("caller") or "")
             segs += more
             segs.sort(key=lambda x: (x["page"], 0 if not x.get("ocr") else 1))
         else:
             ocr_info = [{"error": "글자 인식 서버 설정(OCR_KEY)이 없어 스캔 쪽·그림 글자를 꺼내지 않음"}]
     return {"pages": pages, "segments": segs, "scanned_pages": scanned, "body_size": med,
-            "ocr": ocr_info, "ocr_not_done_pages": sorted(set(ocr_left)), "figures": len(fig_jobs)}
+            "ocr": ocr_info, "ocr_not_done_pages": sorted({j[0] + 1 for j in left}), "figures": len(fig_jobs),
+            "figures_skipped": fig_skip, "ocr_left_jobs": _jobs_out(left)}
+
+
+OCR_CAP = 120    # 한 번에 인식하는 쪽·그림 수(나머지는 같은 upload_id로 다시 열면 이어서 — ocr_more)
+FIG_REPEAT = 3   # 같은 그림이 이 쪽 수 이상 되풀이되면 틀(바탕·로고)로 본다
+
+
+def _jobs_out(jobs):
+    return [[j[0], ([round(v, 2) for v in j[1]] if j[1] is not None else None), j[2], bool(j[3]), j[4]] for j in jobs]
+
+
+def ocr_more(data: bytes, jobs: list, segs: list, caller: str = "", cap: int = OCR_CAP):
+    """앞서 다 하지 못한 글자 인식을 이어서 한다(1.5.1). jobs = extract가 남긴 ocr_left_jobs.
+    돌려줌: (새 덩어리를 더한 전체 덩어리, 이번 인식 요약, 아직 남은 작업)."""
+    from . import ocrx
+    doc = open_doc(data)
+    now = [(j[0], (pymupdf.Rect(j[1]) if j[1] else None), j[2], j[3], j[4]) for j in jobs[:cap]]
+    start = {}
+    for s in segs:  # 같은 쪽에 이미 있는 인식 덩어리 번호 뒤로 이어 붙인다(id 겹침 방지)
+        m = re.match(r"p(\d+)-o(\d+)$", s.get("id") or "")
+        if m:
+            start[int(m.group(1)) - 1] = max(start.get(int(m.group(1)) - 1, 0), int(m.group(2)) + 1)
+    more, info = ocrx.run(doc, now, caller=caller, start=start)
+    out = list(segs) + more
+    out.sort(key=lambda x: (x["page"], 0 if not x.get("ocr") else 1))
+    return out, info, jobs[cap:]
 
 
 def _mark_repeats(segs, npages):
