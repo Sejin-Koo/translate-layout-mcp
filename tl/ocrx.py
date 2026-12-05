@@ -271,6 +271,22 @@ def _gap_cap(upl, lowl) -> float:
     return 0.75
 
 
+SCAN_BOLD = 1.2
+
+
+def _mark_bold(segs) -> None:
+    """스캔 글의 굵기(1.5.7): 같은 쪽·같은 크기(±15%) 글 5개 이상 가운데 획 두께가 아래 사분위(보통 글씨)의 1.2배 이상이면 굵게.
+    크기가 같은 글끼리만 견준다 — 획 두께÷줄 높이를 쪽 전체와 견주면 굵은 행과 보통 행이 겹쳤다. 견줄 글이 없는 제목은 판정하지 않는다.
+    채점(원문 글꼴이 있는 재무표 3쪽, 88덩어리 중 굵은 글 29): 맞게 굵게 21, 잘못 굵게 0, 놓침 8."""
+    rows = [s for s in segs if s.get("_tk")]
+    for s in rows:
+        grp = sorted(o["_tk"] for o in rows if abs(o["size"] - s["size"]) <= 0.15 * s["size"])
+        if len(grp) >= 5 and s["_tk"] >= SCAN_BOLD * grp[len(grp) // 4]:
+            s["bold"] = True
+    for s in segs:
+        s.pop("_tk", None)
+
+
 def _row_mate(l, sup):
     """이 줄과 같은 높이의 오른쪽에 있는 숫자뿐인 줄(표의 같은 행 숫자 칸) — 없으면 None."""
     b = l["bbox"]
@@ -538,7 +554,9 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
         fl = _split_gutters(_split_columns(_join_frags(fl)), sup)
         fl.sort(key=lambda l: (str(l.get("para")), l["bbox"]["y0"]))
         segs, n = _segs_rot(page, pno, layout, clip, pix, kind, fl, rot, segs, n, W, Hh, sx, sy, der, sup, arr)
-    return _norm_sizes(segs, False)
+    segs = _norm_sizes(segs, False)
+    _mark_bold(segs)
+    return segs
 
 
 def _frame_view(a, rot, W, Hh):
@@ -723,6 +741,14 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
                      "lh": lh if lh and 1.0 <= lh <= 2.5 else None, "align": align, "colors": {}, "text": text,
                      "chars": len(text), "ocr": {"bg": bg, "conf": conf, "engine": layout.get("engine"),
                                                  "lines": [[round(v, 2) for v in _ln_rect(l)] for l in g["lines"]]}})
+        if arr is not None:
+            try:
+                kx, ky = arr.shape[1] / W, arr.shape[0] / Hh
+                tk = figtext.thick(arr, (ub["x0"] * kx, ub["y0"] * ky, ub["x1"] * kx, ub["y1"] * ky))
+                if tk:
+                    segs[-1]["_tk"] = tk
+            except Exception:  # noqa: BLE001
+                pass
         if room:
             segs[-1]["ocr"]["room"] = room
             segs[-1]["ocr"]["valign"] = "top"
