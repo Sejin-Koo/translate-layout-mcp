@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.5.1"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.5.2"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -101,6 +101,7 @@ TOOLS = [
             "pages": {"type": "string", "description": "쪽 범위(예: 1-3, 5) — PDF만"},
             "offset": {"type": "integer", "description": "이어 받을 위치(앞 결과의 next_offset)"},
             "max_chars": {"type": "integer", "description": "한 번에 받을 글자 수(기본 12000, 최대 40000)"},
+            "max_segments": {"type": "integer", "description": "한 번에 받을 덩어리 수(기본 120, 최대 400)"},
             "pending_only": {"type": "boolean", "description": "아직 번역문이 없는 것만(기본 true)"},
             "include_header_footer": {"type": "boolean", "description": "머리말·꼬리말(쪽마다 되풀이되는 글)도(기본 false — 학술지 이름·쪽 번호 등은 원문 유지가 보통)"}}},
     },
@@ -447,8 +448,9 @@ def t_segments(a):
             and (sel is None or s.get("page") in sel) and (not pend or s["id"] not in tr)]
     off = int(a.get("offset") or 0)
     cap = min(int(a.get("max_chars") or 12000), 40000)
+    nmax = max(1, min(int(a.get("max_segments") or 120), 400))  # 짧은 덩어리(그림 속 글)가 많으면 한 번에 400개씩 나가 doc_put 인자가 너무 커졌다(1.5.2)
     out, used, i = [], 0, off
-    while i < len(pool) and (not out or used + pool[i]["chars"] <= cap):
+    while i < len(pool) and len(out) < nmax and (not out or used + pool[i]["chars"] <= cap):
         s = pool[i]
         row = {"id": s["id"], "kind": KIND_NOTE.get(s["kind"], s["kind"]), "text": s["text"]}
         if s.get("page"):
