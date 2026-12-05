@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.5.0"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.5.1"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -335,7 +335,7 @@ def t_open(a):
     if kind == "pdf":
         fig = a.get("figures", True) is not False
         ocr = {"scan": a.get("ocr_engine") or "prefer_google", "figures": (a.get("figure_engine") or "prefer_google") if fig else None,
-               "caller": CALLER.get(), "max_pages": 60}
+               "caller": CALLER.get()}
     ex = _extract(kind, data, ocr)
     segs = ex["segments"]
     doc_id = "d" + secrets.token_hex(8)
@@ -347,6 +347,8 @@ def t_open(a):
     if uid:
         m["uid"] = uid
         store.put_json(f"up:{uid}:doc", {"doc_id": doc_id})
+    if ex.get("ocr_left_jobs"):  # 다 하지 못한 글자 인식 — 같은 upload_id로 다시 열면 이어서 한다(1.5.1)
+        m["ocr_left"] = ex["ocr_left_jobs"]
     store.put_json(f"doc:{doc_id}:meta", m)
     store.incr(f"use:{_month()}:docs")
     if m["pages"]:
@@ -378,7 +380,8 @@ def _ocr_summary(ex):
     return {"recognized": eng, "segments": sum(i.get("segments") or 0 for i in info),
             "errors": [i for i in info if i.get("error")][:5] or None,
             "not_done_pages": ex.get("ocr_not_done_pages") or None,
-            "figures_found": ex.get("figures")}
+            "figures_found": ex.get("figures"),
+            "figures_skipped_repeated": ex.get("figures_skipped") or None}
 
 
 def _open_note(ex, from_image):
@@ -389,17 +392,41 @@ def _open_note(ex, from_image):
         notes.append("스캔 쪽·그림 속 글자는 글자 인식(OCR) 결과라 숫자·이름이 틀릴 수 있습니다 — 덩어리 종류 '인식 글'은 원문 그림과 대조가 필요합니다. "
                      "번역하지 않고 doc_build를 부르면 인식 글을 고칠 수 있는 Word·PPT(그리고 글자 찾기가 되는 PDF)로 바꿔 줍니다")
     if ex.get("ocr_not_done_pages"):
-        notes.append(f"한 번에 60쪽(그림)까지 인식합니다 — 인식하지 못한 쪽: {ex['ocr_not_done_pages'][:20]}")
+        notes.append(f"글자 인식이 남았습니다(한 번에 {pdfx.OCR_CAP}건) — 같은 upload_id로 doc_open을 다시 부르면 이어서 인식합니다(넣어 둔 번역문은 그대로). "
+                     f"ocr.not_done_pages가 없어질 때까지 되풀이하세요. 남은 쪽: {ex['ocr_not_done_pages'][:20]}")
     return " / ".join(notes) or None
 
 
 def _status(doc_id, m):
     """다시 연 문서의 진행 상황(같은 upload_id로 doc_open을 다시 부른 때)."""
     segs = _segs(doc_id)
+    ocr = None
+    if m.get("ocr_left") and m["kind"] == "pdf":  # 남은 글자 인식을 이어서 한다(1.5.1)
+        data = store.get_bytes(f"src:{doc_id}")
+        if data:
+            segs, info, rest = pdfx.ocr_more(data, m["ocr_left"], segs, caller=CALLER.get())
+            m["seg_n"] = store.put_bytes(f"seg:{doc_id}", json.dumps(segs, ensure_ascii=False).encode())
+            if rest:
+                m["ocr_left"] = rest
+            else:
+                m.pop("ocr_left", None)
+            store.put_json(f"doc:{doc_id}:meta", m)
+            ocr = _ocr_summary({"ocr": info, "ocr_not_done_pages": sorted({j[0] + 1 for j in rest})})
+            if ocr:
+                ocr.pop("figures_found", None)
     tr = store.hgetall(f"tr:{doc_id}")
     todo = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
     left = [s for s in todo if s["id"] not in tr]
     _touch(doc_id, m)
+    if ocr:
+        nd = ocr.get("not_done_pages")
+        return {"doc_id": doc_id, "reopened": True, "format": m["kind"], "filename": m["name"], "pages": m["pages"] or None,
+                "segments_to_translate": len(todo), "chars_to_translate": sum(s["chars"] for s in todo),
+                "translated_segments": len(todo) - len(left), "remaining_segments": len(left),
+                "remaining_chars": sum(s["chars"] for s in left), "staged_pages": m.get("stg") or None, "ocr": ocr,
+                "next": ("같은 upload_id로 doc_open을 다시 불러 남은 글자 인식을 이어 하세요" if nd else "doc_segments(doc_id)로 남은 덩어리를 받으세요"),
+                "note": "남은 글자 인식을 이어서 했습니다 — 새로 생긴 인식 덩어리가 더해졌고 넣어 둔 번역문은 그대로입니다"
+                        + (f" / 아직 인식하지 못한 쪽: {nd[:20]}" if nd else " / 글자 인식을 모두 마쳤습니다")}
     return {"doc_id": doc_id, "reopened": True, "format": m["kind"], "filename": m["name"], "pages": m["pages"] or None,
             "segments_to_translate": len(todo), "chars_to_translate": sum(s["chars"] for s in todo),
             "translated_segments": len(todo) - len(left), "remaining_segments": len(left),
