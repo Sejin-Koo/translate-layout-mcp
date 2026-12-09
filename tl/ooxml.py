@@ -63,22 +63,56 @@ def _ns(kind):
     return {"docx": W, "pptx": A, "xlsx": S}[kind]
 
 
+# 덩어리 안에서 조각마다 다를 수 있는 '보이는' 서식(굵게·기울임·첨자·색은 따로 표시) — 1.6.2
+# 이것이 덩어리 기본과 다르면 <cN>으로 표시하고 그 조각의 서식(rPr)을 기억했다가 그대로 되살린다.
+# 1.6.1까지는 굵게·기울임·첨자·색만 비교해 밑줄·취소선·형광펜·글자 크기·문자 스타일이 덩어리 기본에 묻혀 사라졌다(2026-12-09 계약서 시험: 밑줄 31 → 4).
+_EXTRA_DOCX = ("rStyle", "u", "strike", "dstrike", "highlight", "shd", "caps", "smallCaps", "sz", "bdr", "em")
+_EXTRA_XLSX = ("u", "strike", "sz")
+_EXTRA_PPTX_ATTR = ("u", "strike", "sz", "cap")
+_OFF = ("0", "false", "none", "noStrike")
+
+
+def _extra_key(kind, rpr) -> str:
+    """조각의 보이는 서식 중 굵게·기울임·첨자·색 밖의 것을 비교용 문자열로."""
+    if rpr is None:
+        return ""
+    if kind == "pptx":
+        parts = [f"{a}={rpr.get(a)}" for a in _EXTRA_PPTX_ATTR if rpr.get(a) not in (None,) + _OFF]
+        hl = rpr.find(f"{{{A}}}highlight")
+        if hl is not None:
+            parts.append("hl=" + etree.tostring(hl).decode())
+        return ";".join(parts)
+    ns = _ns(kind)
+    vk = f"{{{ns}}}val" if kind == "docx" else "val"
+    parts = []
+    for tag in (_EXTRA_DOCX if kind == "docx" else _EXTRA_XLSX):
+        e = rpr.find(f"{{{ns}}}{tag}")
+        if e is None:
+            continue
+        v = e.get(vk)
+        if v in _OFF:
+            continue
+        attrs = ",".join(f"{etree.QName(k).localname}={e.get(k)}" for k in sorted(e.keys()))
+        parts.append(f"{tag}[{attrs}]")
+    return ";".join(parts)
+
+
 def _run_style(kind, r):
-    """(굵게, 기울임, 위/아래첨자, 색) — 덩어리 기본과 비교하는 데 쓴다."""
+    """(굵게, 기울임, 위/아래첨자, 색, 그 밖의 보이는 서식) — 덩어리 기본과 비교하는 데 쓴다."""
     ns = _ns(kind)
     if kind == "pptx":
         rpr = r.find(f"{{{A}}}rPr")
         if rpr is None:
-            return (False, False, "", "")
+            return (False, False, "", "", "")
         b = rpr.get("b") in ("1", "true")
         i = rpr.get("i") in ("1", "true")
         bl = rpr.get("baseline") or "0"
         va = "sup" if bl.lstrip("+").isdigit() and int(bl) > 0 else ("sub" if bl.startswith("-") else "")
         c = rpr.find(f"{{{A}}}solidFill/{{{A}}}srgbClr")
-        return (b, i, va, c.get("val") if c is not None else "")
+        return (b, i, va, c.get("val") if c is not None else "", _extra_key(kind, rpr))
     rpr = r.find(f"{{{ns}}}rPr")
     if rpr is None:
-        return (False, False, "", "")
+        return (False, False, "", "", "")
 
     def on(tag):
         e = rpr.find(f"{{{ns}}}{tag}")
@@ -87,7 +121,11 @@ def _run_style(kind, r):
     vav = va.get(f"{{{ns}}}val" if kind == "docx" else "val") if va is not None else ""
     c = rpr.find(f"{{{ns}}}color")
     cv = (c.get(f"{{{ns}}}val") if kind == "docx" else c.get("rgb")) if c is not None else ""
-    return (on("b"), on("i"), {"superscript": "sup", "subscript": "sub"}.get(vav or "", ""), cv or "")
+    return (on("b"), on("i"), {"superscript": "sup", "subscript": "sub"}.get(vav or "", ""), cv or "", _extra_key(kind, rpr))
+
+
+def _rpr_of(kind, r):
+    return r.find(f"{{{A}}}rPr") if kind == "pptx" else r.find(f"{{{_ns(kind)}}}rPr")
 
 
 def _run_text(kind, r) -> str | None:
@@ -146,21 +184,44 @@ def _groups(kind, p):
     return groups
 
 
+_FX_WORD = {"u": "밑줄", "strike": "취소선", "dstrike": "이중 취소선", "highlight": "형광펜", "hl": "형광펜", "shd": "음영",
+            "caps": "대문자", "smallCaps": "작은 대문자", "cap": "대문자", "bdr": "테두리", "em": "강조점"}
+
+
+def _fx_names(kind, runs) -> set:
+    """조각들에 있는 보이는 서식 이름(밑줄·취소선 등) — 번역 뒤 사라졌는지 점검용(글자 크기·문자 스타일은 빼고 본다)."""
+    out = set()
+    for r in runs:
+        if etree.QName(r).localname != "r":
+            continue
+        t = _run_text(kind, r)
+        if t is None or not (t.strip() or "\t" in t):
+            continue
+        for part in filter(None, _extra_key(kind, _rpr_of(kind, r)).split(";")):
+            name = re.split(r"[\[=]", part, 1)[0]
+            if name in ("sz", "rStyle"):
+                continue
+            out.add(_FX_WORD.get(name, name))
+    return out
+
+
 def _group_markup(kind, runs):
     styles = Counter()
     texts = []
     for r in runs:
         if kind == "pptx" and etree.QName(r).localname == "br":
-            texts.append((None, "\n"))
+            texts.append((None, "\n", None))
             continue
         t = _run_text(kind, r) or ""
         st = _run_style(kind, r)
         styles[st] += len(t.strip())
-        texts.append((st, t))
-    base = styles.most_common(1)[0][0] if styles else (False, False, "", "")
+        texts.append((st, t, r))
+    base = styles.most_common(1)[0][0] if styles else (False, False, "", "", "")
     colors, ckey, out = {}, {}, []
-    for st, t in texts:
-        if st is None or not t.strip():
+    for st, t, r in texts:
+        if st is None or (not t.strip() and not ("\t" in t and st[4] != base[4])):
+            # 빈칸만 있는 조각은 서식을 따지지 않는다 — 단 밑줄 친 탭(서명란 '서명: ____')처럼
+            # 서식이 덩어리 기본과 다른 탭 조각은 아래에서 <cN>으로 감싸 그 서식을 되살린다(1.6.2)
             out.append(esc(t))
             continue
         x = esc(t)
@@ -171,11 +232,21 @@ def _group_markup(kind, runs):
             wraps.append("b")
         if st[1] and not base[1]:
             wraps.append("i")
-        if st[3] and st[3] != base[3]:
-            if st[3] not in ckey:
-                ckey[st[3]] = f"c{len(ckey) + 1}"
-                colors[ckey[st[3]]] = "#" + st[3][-6:]
-            wraps.append(ckey[st[3]])
+        if st[4] != base[4]:
+            # 밑줄·취소선·크기 등이 덩어리 기본과 다름 — 그 조각의 서식을 통째로 기억(색 포함)
+            k = ("x", st[3], st[4])
+            if k not in ckey:
+                ckey[k] = f"c{len(ckey) + 1}"
+                rp = _rpr_of(kind, r)
+                colors[ckey[k]] = {"color": ("#" + st[3][-6:]) if st[3] else "",
+                                   "rpr": etree.tostring(rp).decode() if rp is not None else ""}
+            wraps.append(ckey[k])
+        elif st[3] and st[3] != base[3]:
+            k = st[3]
+            if k not in ckey:
+                ckey[k] = f"c{len(ckey) + 1}"
+                colors[ckey[k]] = "#" + st[3][-6:]
+            wraps.append(ckey[k])
         for w in wraps:
             x = f"<{w}>{x}</{w}>"
         out.append(x)
@@ -268,9 +339,16 @@ def _new_runs(kind, proto, text, colors, target_ko):
                 out.append(br)
                 continue
             r = etree.Element(proto.tag)
-            rp = proto.find(f"{{{ns}}}rPr")
-            rp = copy.deepcopy(rp) if rp is not None else None
-            r_style = (st["b"] > 0, st["i"] > 0, "sup" if st["sup"] else ("sub" if st["sub"] else ""), col[-1] if col else "")
+            top = col[-1] if col else ""
+            if isinstance(top, dict):
+                # 덩어리 기본과 서식이 다른 조각(밑줄 등) — 그 조각의 원래 서식으로
+                rp = etree.fromstring(top["rpr"]) if top.get("rpr") else None
+                ccol = top.get("color", "")
+            else:
+                rp = proto.find(f"{{{ns}}}rPr")
+                rp = copy.deepcopy(rp) if rp is not None else None
+                ccol = top
+            r_style = (st["b"] > 0, st["i"] > 0, "sup" if st["sup"] else ("sub" if st["sub"] else ""), ccol)
             rp = _apply_style(kind, rp, r_style, target_ko)
             if rp is not None:
                 r.append(rp)
@@ -379,8 +457,12 @@ def build(data: bytes, kind: str, tr: dict[str, str], target_lang: str = "ko") -
                     if re.sub(r"\s+", " ", plain(tr[uid])).strip() == re.sub(r"\s+", " ", plain(text)).strip():
                         report["same_as_source"] += 1
                         continue
-                    _replace(kind, runs, tr[uid], colors, target_ko)
+                    src_fx = _fx_names(kind, runs)
+                    new = _replace(kind, runs, tr[uid], colors, target_ko)
                     report["placed"] += 1
+                    lost = src_fx - _fx_names(kind, new or [])
+                    if lost:  # 원문 조각의 밑줄 등이 번역문에서 사라짐(<cN> 태그를 빼고 넣은 경우 등) — 1.6.2
+                        report.setdefault("format_lost", []).append({"id": uid, "lost": sorted(lost)})
                 raw = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             zout.writestr(info, raw)
     return out.getvalue(), report
@@ -393,7 +475,7 @@ def _replace(kind, runs, text, colors, target_ko):
         t.text = plain(text)
         if t.text != t.text.strip():
             t.set(XML_SPACE, "preserve")
-        return
+        return None
     _t, _c, base = _group_markup(kind, runs)
     rr = [r for r in runs if etree.QName(r).localname == "r"]
     # 덩어리 기본 서식인 조각을 바탕으로(첫 조각이 굵은 낱말이면 전체가 굵어지는 것을 막음)
@@ -411,3 +493,4 @@ def _replace(kind, runs, text, colors, target_ko):
             ppr = etree.Element(f"{{{A}}}pPr")
             parent.insert(0, ppr)
         ppr.set("eaLnBrk", "0")  # 한국어를 낱말 단위로 줄바꿈
+    return new
