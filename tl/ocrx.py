@@ -374,10 +374,15 @@ _ASC = re.compile(r"[A-Z0-9bdfhklt/&→%#!?]")
 _HANGUL = re.compile(r"[가-힣]")
 
 
+_BOX = re.compile("[☐☑☒□■▢]")
+
+
 def _em(text: str, h: float) -> float:
     """인식 줄 상자 높이(글자 잉크 높이) → 글자 크기(em). 내림자(g·p·y·괄호)·올림자(대문자·b·d·숫자) 유무로 잉크가 em의 몇 배인지 다르다."""
     if _HANGUL.search(text):
         return h / 0.9
+    if _BOX.search(text):  # 1.6.2: 서식 확인란(☐)은 글자보다 높아 줄 상자가 커진다 — 1099-B '☐ Corrected'가 14pt로 재였다(본래 7pt)
+        return h / 1.15
     d, a = bool(_DESC.search(text)), bool(_ASC.search(text))
     if d and a:
         return h / 0.98
@@ -400,6 +405,48 @@ def _join(texts):
         else:
             out += " " + t
     return out
+
+
+_BUL = "•◦▪‣∙●"
+
+
+def _fig_list(it):
+    """1.6.2: 도형 안 글이 글머리 목록이면 항목마다 줄을 나눈 글(앞에 '• ')을, 아니면 None.
+    인식기는 글머리(•)를 따로 떨어진 작은 글로 주는데, 위아래 순서로만 늘어놓으면 '(n = 83) •'처럼 항목 뒤에 붙거나 빠졌다
+    (2026-12-09 임상 논문 흐름도 '제외' 상자). 글머리 높이를 줄에 맞춰 붙이고, 글머리가 빠진 줄도 같은 들여쓰기면 항목으로 본다.
+    소문자로 시작하는 줄은 앞 항목이 이어진 것('Completed information' / 'session (n = 207)')."""
+    bul = [x for x in it if x["l"]["text"].strip() and all(ch in _BUL + " " for ch in x["l"]["text"].strip())]
+    rest = [x for x in it if x not in bul]
+    if not rest or not (bul or any(x["l"]["text"].strip()[:1] in _BUL for x in rest)):
+        return None
+    hs = sorted(x["box"][3] - x["box"][1] for x in rest)
+    h = hs[len(hs) // 2] or 1
+    rows = []
+    for x in sorted(rest, key=lambda x: (x["box"][1] + x["box"][3]) / 2):
+        cy = (x["box"][1] + x["box"][3]) / 2
+        if rows and abs(cy - rows[-1]["cy"]) < 0.5 * h:
+            rows[-1]["it"].append(x)
+        else:
+            rows.append({"cy": cy, "it": [x]})
+    for r in rows:
+        r["it"].sort(key=lambda x: x["box"][0])
+        r["x0"] = r["it"][0]["box"][0]
+        r["t"] = " ".join(x["l"]["text"].strip() for x in r["it"])
+        r["b"] = r["t"][:1] in _BUL or any(abs((b["box"][1] + b["box"][3]) / 2 - r["cy"]) < 0.6 * h and b["box"][2] <= r["x0"] + 0.3 * h for b in bul)
+        r["t"] = r["t"].lstrip(_BUL + " ")
+    col = [r["x0"] for r in rows if r["b"]]
+    if not col:
+        return None
+    col = sorted(col)[len(col) // 2]
+    out = []
+    for r in rows:
+        if not r["b"] and out and r["t"][:1].islower():
+            out[-1] += " " + r["t"]
+        elif r["b"] or abs(r["x0"] - col) < 0.6 * h:
+            out.append("• " + r["t"])
+        else:
+            out.append(r["t"])
+    return "\n".join(out)
 
 
 def _same_box(p, q) -> bool:
@@ -504,7 +551,10 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
             else:
                 room = (ub[0], ya, ub[2] + 0.8 * right, yb)
             room = (max(0, room[0]), max(0, room[1]), min(W, room[2]), min(H, room[3]))
-        text = _join(x["l"]["text"] for x in it).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        lst = _fig_list(it) if c else None
+        if lst:
+            align = "left"
+        text = (lst or _join(x["l"]["text"] for x in it)).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         conf = round(statistics.mean(x["l"].get("conf") or 0 for x in it))
         n += 1
         segs.append({"id": f"p{pno + 1}-o{n}", "page": pno + 1, "kind": kind, "rot": 0, "translate": True,
@@ -513,7 +563,8 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
                      "chars": len(text),
                      "ocr": {"bg": figtext.hexc(main["bg"]), "conf": conf, "engine": layout.get("engine"),
                              "lines": [[round(v, 2) for v in to_page(x["box"])] for x in it],
-                             "room": [round(v, 2) for v in to_page(room)], "box": bool(c), "valign": "middle" if c else "top"}})
+                             "room": [round(v, 2) for v in to_page(room)], "box": bool(c), "valign": "middle" if c else "top",
+                             **({"shape": [round(v, 2) for v in to_page(c[:4])]} if c and c[4] == "rect" else {})}})
     # 크기: 대표 크기와 가까운 것만 맞춘다(제목처럼 확실히 큰 글은 그대로). 0.5pt 단위로
     if segs:
         sizes = sorted(x["size"] for x in segs for _ in range(max(1, x["chars"] // 10)))
@@ -725,7 +776,7 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
         # 1.4.1: 줄 상자 높이(잉크 높이)를 낱자 모양으로 em으로 바꿔 잰다(그림 속 글과 같은 _em). 전에는 높이 ÷ 1.25로 잡아
         # 원래 크기보다 20% 남짓 작게 들어갔다(같은 논문 원본 PDF 대조: 본문 9pt → 7pt, 표 7pt → 5.5~6pt, 제목 13.5pt → 10pt)
         hs = sorted(_em(l["text"], (l["bbox"]["y1"] - l["bbox"]["y0"]) * ssz) for l in g["lines"])
-        size = round(max(4.0, hs[len(hs) // 2]) * 2) / 2
+        size = round(max(4.0, hs[(len(hs) - 1) // 2]) * 2) / 2  # 1.6.2: 줄이 짝수면 작은 쪽 중앙값(큰 쪽은 확인란·괄호로 부푼 줄일 때가 많다)
         steps = [(g["lines"][i + 1]["bbox"]["y0"] - g["lines"][i]["bbox"]["y0"]) * ssz for i in range(len(g["lines"]) - 1)]
         lh = round(statistics.median(steps) / size, 2) if steps else None
         xs0 = [l["bbox"]["x0"] for l in g["lines"]]
