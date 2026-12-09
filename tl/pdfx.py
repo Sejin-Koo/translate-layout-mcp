@@ -210,11 +210,27 @@ def _table_clusters(lines) -> list[list[dict]]:
     """표 영역의 줄을 칸 단위로 묶는다 — 읽는 방향 범위가 겹치고 줄 간격이 가까우면 같은 칸."""
     parts = [p for l in lines for p in _split_line(l) if any(sp["text"].strip() for sp in p["spans"])]
     parts.sort(key=lambda p: (_frame(p["bbox"], _line_rot(p)).y0, _frame(p["bbox"], _line_rot(p)).x0))
+    # 1.6.1: 같은 높이의 옆 칸(행 짝). 위아래로 붙은 두 줄이 저마다 숫자 칸을 옆에 두고 있으면 서로 다른 행이다
+    # — 재무제표의 항목 이름 열('Products' / 'Services' / 'Total net sales')이 한 칸으로 묶여, 번역문이 한 문단으로
+    # 다시 흘러 숫자 행과 어긋났다(2026-12-09 공개 예제 10-K). 스캔 쪽의 1.5.5 규칙과 같은 생각.
+    fr = [_frame(p["bbox"], _line_rot(p)) for p in parts]
+    txt = ["".join(sp["text"] for sp in p["spans"]).strip() for p in parts]
+    mates: list[list[int]] = []
+    for i, p in enumerate(parts):
+        a, sz = fr[i], max(sp["size"] for sp in p["spans"])
+        cy = (a.y0 + a.y1) / 2
+        mates.append([j for j, o in enumerate(fr) if j != i and _line_rot(parts[j]) == _line_rot(p)
+                      and o.y0 - 0.2 * sz <= cy <= o.y1 + 0.2 * sz and (o.x0 - a.x1 > 0.8 * sz or a.x0 - o.x1 > 0.8 * sz)])
+
+    def num_mate(i):
+        return any(txt[j] and not re.search(r"[A-Za-z가-힣]{2,}", txt[j]) and re.search(r"\d", txt[j]) for j in mates[i])
+
     clusters: list[list[dict]] = []
+    cidx: list[list[int]] = []
     boxes: list[pymupdf.Rect] = []
-    for p in parts:
+    for k, p in enumerate(parts):
         rot = _line_rot(p)
-        f = _frame(p["bbox"], rot)
+        f = fr[k]
         size = max(sp["size"] for sp in p["spans"])
         hit = None
         for i in range(len(clusters) - 1, -1, -1):
@@ -223,15 +239,41 @@ def _table_clusters(lines) -> list[list[dict]]:
             c = boxes[i]
             ov = min(c.x1, f.x1) - max(c.x0, f.x0)
             if ov > 0 and -0.3 * size < f.y0 - c.y1 < 0.6 * size:
+                if num_mate(k) and num_mate(cidx[i][-1]):
+                    continue
                 hit = i
                 break
         if hit is None:
             clusters.append([p])
+            cidx.append([k])
             boxes.append(f)
         else:
             clusters[hit].append(p)
+            cidx[hit].append(k)
             boxes[hit] |= f
-    return clusters
+    # 글 칸끼리 짝인 목록 표(약어 | 정의): 줄 대부분이 옆 칸의 줄과 짝이고, 줄 끝이 들쭉날쭉하면(문단처럼 칸 폭을 채운 줄이
+    # 드묾) 줄마다 다른 행으로 나눈다. 짝이 없는 줄(정의가 다음 줄로 넘어간 것)은 윗줄에 붙인다.
+    out: list[list[dict]] = []
+    for cl, ix in zip(clusters, cidx):
+        n = len(cl)
+        if n < 4 or sum(1 for i in ix if mates[i]) < 0.8 * n:
+            out.append(cl)
+            continue
+        x1 = max(fr[i].x1 for i in ix)
+        w = x1 - min(fr[i].x0 for i in ix)
+        full = sum(1 for i in ix[:-1] if fr[i].x1 >= x1 - 0.1 * w)
+        if full >= 0.3 * (n - 1):
+            out.append(cl)
+            continue
+        cur: list[dict] = []
+        for p, i in zip(cl, ix):
+            if cur and mates[i]:
+                out.append(cur)
+                cur = []
+            cur.append(p)
+        if cur:
+            out.append(cur)
+    return out
 
 
 def extract(data: bytes, ocr: dict | None = None) -> dict:
