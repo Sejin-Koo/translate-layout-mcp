@@ -381,7 +381,7 @@ def _em(text: str, h: float) -> float:
     """인식 줄 상자 높이(글자 잉크 높이) → 글자 크기(em). 내림자(g·p·y·괄호)·올림자(대문자·b·d·숫자) 유무로 잉크가 em의 몇 배인지 다르다."""
     if _HANGUL.search(text):
         return h / 0.9
-    if _BOX.search(text):  # 1.6.2: 서식 확인란(☐)은 글자보다 높아 줄 상자가 커진다 — 1099-B '☐ Corrected'가 14pt로 재였다(본래 7pt)
+    if _BOX.search(text):  # 1.6.5: 서식 확인란(☐)은 글자보다 높아 줄 상자가 커진다 — 1099-B '☐ Corrected'가 14pt로 재였다(본래 7pt)
         return h / 1.15
     d, a = bool(_DESC.search(text)), bool(_ASC.search(text))
     if d and a:
@@ -411,7 +411,7 @@ _BUL = "•◦▪‣∙●"
 
 
 def _fig_list(it):
-    """1.6.2: 도형 안 글이 글머리 목록이면 항목마다 줄을 나눈 글(앞에 '• ')을, 아니면 None.
+    """1.6.5: 도형 안 글이 글머리 목록이면 항목마다 줄을 나눈 글(앞에 '• ')을, 아니면 None.
     인식기는 글머리(•)를 따로 떨어진 작은 글로 주는데, 위아래 순서로만 늘어놓으면 '(n = 83) •'처럼 항목 뒤에 붙거나 빠졌다
     (2026-12-09 임상 논문 흐름도 '제외' 상자). 글머리 높이를 줄에 맞춰 붙이고, 글머리가 빠진 줄도 같은 들여쓰기면 항목으로 본다.
     소문자로 시작하는 줄은 앞 항목이 이어진 것('Completed information' / 'session (n = 207)')."""
@@ -776,7 +776,7 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
         # 1.4.1: 줄 상자 높이(잉크 높이)를 낱자 모양으로 em으로 바꿔 잰다(그림 속 글과 같은 _em). 전에는 높이 ÷ 1.25로 잡아
         # 원래 크기보다 20% 남짓 작게 들어갔다(같은 논문 원본 PDF 대조: 본문 9pt → 7pt, 표 7pt → 5.5~6pt, 제목 13.5pt → 10pt)
         hs = sorted(_em(l["text"], (l["bbox"]["y1"] - l["bbox"]["y0"]) * ssz) for l in g["lines"])
-        size = round(max(4.0, hs[(len(hs) - 1) // 2]) * 2) / 2  # 1.6.2: 줄이 짝수면 작은 쪽 중앙값(큰 쪽은 확인란·괄호로 부푼 줄일 때가 많다)
+        size = round(max(4.0, hs[(len(hs) - 1) // 2]) * 2) / 2  # 1.6.5: 줄이 짝수면 작은 쪽 중앙값(큰 쪽은 확인란·괄호로 부푼 줄일 때가 많다)
         steps = [(g["lines"][i + 1]["bbox"]["y0"] - g["lines"][i]["bbox"]["y0"]) * ssz for i in range(len(g["lines"]) - 1)]
         lh = round(statistics.median(steps) / size, 2) if steps else None
         xs0 = [l["bbox"]["x0"] for l in g["lines"]]

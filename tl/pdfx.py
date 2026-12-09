@@ -159,7 +159,7 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
 
 
 def _decorations(page, segs):
-    """1.6.2: 밑줄·취소선(글 아래·가운데를 지나는 가는 선)을 덩어리에 '꾸밈'으로 적는다 — 선은 그림으로 남아 있어 번역문 길이·줄 수가
+    """1.6.5: 밑줄·취소선(글 아래·가운데를 지나는 가는 선)을 덩어리에 '꾸밈'으로 적는다 — 선은 그림으로 남아 있어 번역문 길이·줄 수가
     바뀌면 엉뚱한 자리에 가로줄이 남았다(2026-12-09 매매계약서 머리 '초안' 문구의 붉은 취소선). 만들 때 선을 지우고 글자 꾸밈으로 다시 그린다."""
     try:
         drs = page.get_drawings()
@@ -215,7 +215,7 @@ def _decorations(page, segs):
 
 
 def _col_align(segs):
-    """1.6.2: 한 줄짜리 표 칸은 줄이 하나라 정렬을 알 수 없어 늘 왼쪽으로 넣었다 — 오른쪽 맞춤 항목 이름('Never married'·'Married')
+    """1.6.5: 한 줄짜리 표 칸은 줄이 하나라 정렬을 알 수 없어 늘 왼쪽으로 넣었다 — 오른쪽 맞춤 항목 이름('Never married'·'Married')
     번역이 들쭉날쭉하고, 가운데 맞춤 머리칸('September 30,' / '2023')이 오른쪽으로 밀렸다(2026-12-09 임상 논문 표 1, Apple 손익계산서).
     같은 열(오른쪽 끝이 같은 칸 셋 이상, 왼쪽 끝은 다름)이면 오른쪽, 바로 위아래 칸과 가운데가 같으면 가운데로 둔다."""
     one = [s for s in segs if s["kind"] == "table" and s.get("lh") is None and s.get("rot", 0) == 0 and s["align"] == "left"]
@@ -261,6 +261,24 @@ def _table_like(b, page_rect=None) -> bool:
             if bb.height < 0.05 * page_rect.height:
                 return False
     fr = [(_frame(l["bbox"], _line_rot(l)), max(sp["size"] for sp in l["spans"])) for l in ls]
+    # 1.6.3: 문단 블록 안의 양쪽 맞춤 줄 — 낱말 사이가 크게 벌어진 줄을 PyMuPDF가 낱말마다 다른 줄로 주면, 그 줄 하나 때문에
+    # 문단 전체가 표가 되어 낱말마다 덩어리로 갈렸다(2026-12-09 논문 2쪽 'effects are mediated through anti-' — 번역문이 겹치고
+    # 낱말 조각이 따로 남음). 행 대부분이 블록 폭을 채운 한 줄이면 문단으로 본다(표의 행은 칸으로 나뉘어 블록 폭을 한 줄이 채우지 않음).
+    bx0, bx1 = min(f.x0 for f, _ in fr), max(f.x1 for f, _ in fr)
+    bw = bx1 - bx0
+    rows: list[list[int]] = []
+    for i, (f, s) in enumerate(fr):
+        cy = (f.y0 + f.y1) / 2
+        for r in rows:
+            g = fr[r[0]][0]
+            if abs((g.y0 + g.y1) / 2 - cy) < 0.5 * s:
+                r.append(i)
+                break
+        else:
+            rows.append([i])
+    full = sum(1 for r in rows if len(r) == 1 and fr[r[0]][0].width >= 0.9 * bw)
+    if bw > 0 and full >= 3 and full >= 0.6 * len(rows):
+        return False
     for i in range(len(fr)):
         for j in range(i + 1, len(fr)):
             a, sa = fr[i]
@@ -303,7 +321,7 @@ _JOIN = {"and", "or", "of", "the", "a", "an", "for", "to", "in", "on", "by", "wi
 
 
 def _row_items(lines, others=None) -> list[list[dict]]:
-    """1.6.2: 한 덩어리의 줄을 '이어지는 문단'과 '따로 놓인 항목'으로 가른다. 따로 놓인 항목(머리칸 아래 값, 항목 이름 목록,
+    """1.6.5: 한 덩어리의 줄을 '이어지는 문단'과 '따로 놓인 항목'으로 가른다. 따로 놓인 항목(머리칸 아래 값, 항목 이름 목록,
     서식의 칸 이름, 주소 줄)을 한 덩어리로 두면 번역문이 한 문단으로 다시 흘러 원래 줄 자리와 어긋나고 이웃 글과 겹쳤다
     (2026-12-09 공개 예제 20개 — 청구서 머리칸, 임상 표 1의 항목 이름, 보험 증명서 칸 이름, 손익계산서 'Net sales:/Products').
     줄을 나누는 경우: ① 줄 사이가 글자 높이의 0.9배 넘게 벌어짐 ② 두 줄의 굵기·크기가 다름(한 줄 전체가 한 모양일 때)
@@ -483,7 +501,7 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
         img_rects = [pymupdf.Rect(i["bbox"]) for i in infos]
         blocks = [b for b in d["blocks"] if b.get("type") == 0]
         all_lines = [l for b in blocks for l in b["lines"] if any(sp["text"].strip() for sp in l["spans"])]
-        # 1.6.2: 스캔 그림 위에 보이지 않는 글자 층(이전 글자 인식 결과)만 있는 쪽은 스캔 쪽으로 다룬다 — 그 글자 층을 번역해
+        # 1.6.5: 스캔 그림 위에 보이지 않는 글자 층(이전 글자 인식 결과)만 있는 쪽은 스캔 쪽으로 다룬다 — 그 글자 층을 번역해
         # 넣으면 그림 속 원래 글자를 지우지 못해 번역문과 원문 그림이 겹쳤다(2026-12-09 1099-B 서식). 글자 층은 품질도 낮다.
         if all_lines and img_rects and max(r.get_area() for r in img_rects) > 0.6 * area:
             vis = sum(len(sp["text"].strip()) for l in all_lines for sp in l["spans"] if sp.get("alpha", 255) != 0)
@@ -659,8 +677,16 @@ def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
         bottom = bound.y1 - 20
         right = max([f.x1 for _, f in fr] + [r.x1])
     nb = None  # 바로 아래 덩어리의 윗변
+    # 1.6.4: 아래 덩어리가 이 덩어리 끝보다 조금 위에서 시작하면(문단 사이 상자가 글자 높이 때문에 몇 pt 겹침) '아래'로 보지 않아
+    # 자리가 쪽 아래 끝까지 늘어나고, 번역문이 다음 문단 위로 흘렀다(2026-12-09 논문 s13195-022-00973-1 2·4·6·7·9쪽).
+    # 줄 높이의 0.6배 안쪽에서 시작하는 덩어리도 아래 덩어리로 본다(자리는 자기 상자보다 줄이지 않음).
+    # 아래 덩어리가 이 상자 끝보다 위에서 시작하면(첨자·내림 글자로 상자 아래가 부풀어 있음) 자리 끝을 그 덩어리 바로 위로 줄인다.
+    near = max(1.0, 0.6 * seg.get("size", 10))
+    cap = None
     for _, f in fr:
-        if f.y0 >= r.y1 - 1 and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:
+        if f.y0 > r.y0 + 0.5 * r.height and f.y0 < r.y1 - 1 and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:
+            cap = min(cap if cap is not None else f.y0, f.y0)
+        if f.y0 >= r.y1 - near and f.y0 > r.y0 + 0.5 * r.height and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:
             bottom = min(bottom, f.y0 - (1 if seg.get("region") else 2))
         if f.y0 > (r.y0 + r.y1) / 2 and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:  # 줄 상자가 살짝 겹쳐도 아래 줄로 본다
             nb = f.y0 if nb is None else min(nb, f.y0)
@@ -671,7 +697,7 @@ def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
                 right = min(right, f.x0 - 4)
         x1 = max(x1, right)
     x0 = r.x0
-    # 1.6.2: 오른쪽·가운데 맞춤 한 줄 표 칸은 칸 오른쪽 끝(가운데)을 지키고 왼쪽(양쪽)으로 넓힌다 — 칸 영역 오른쪽 끝까지 넓히면
+    # 1.6.5: 오른쪽·가운데 맞춤 한 줄 표 칸은 칸 오른쪽 끝(가운데)을 지키고 왼쪽(양쪽)으로 넓힌다 — 칸 영역 오른쪽 끝까지 넓히면
     # 맞춤 기준이 옮겨져 번역문이 다른 열로 밀린다
     if seg.get("region") and seg.get("lh") is None and seg.get("align") in ("right", "center"):
         left = reg.x0 + 1
@@ -684,9 +710,11 @@ def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
             e = max(0.0, min(r.x0 - left, x1 - r.x1))
             x0, x1 = r.x0 - e, r.x1 + e
     y1 = max(r.y1, bottom) if seg.get("kind") != "header_footer" else r.y1 + 0.3 * seg["size"]
+    if cap is not None:
+        y1 = min(y1, cap - 0.5)
     if seg.get("lh") is None:
         y1 = max(y1, r.y0 + seg["size"] * 1.3)
-        # 1.6.2: 한 줄 글의 최소 높이(글자 1.3배)가 바로 아래 덩어리를 넘으면 그 앞까지만 — 줄 간격이 촘촘한 서식에서 번역문이
+        # 1.6.5: 한 줄 글의 최소 높이(글자 1.3배)가 바로 아래 덩어리를 넘으면 그 앞까지만 — 줄 간격이 촘촘한 서식에서 번역문이
         # 아래 줄과 겹쳤다(2026-12-09 보험 증명서 '보험 개시일'/'(MM/DD/YYYY)'). 다만 줄 상자(글자 1.22배)만큼은 남긴다 — 이보다
         # 줄이면 줄 간격이 촘촘한 표에서 한 줄 글이 작게 줄었다(2026-12-09 재무상태표 '보통주·주식발행초과금' 줄)
         if nb is not None:
@@ -850,7 +878,7 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
                 # 둘레 폭은 글자 높이 기준 — 세로로 돌린 줄은 상자 높이가 줄 길이라 짧은 변을 쓴다(1.4.0: 머리칸 짙은 바탕이 흰색으로 지워지던 문제)
                 vt = s.get("rot", 0) % 180 == 90
                 figtext.erase(a, box, pad=0.35 * ((box[2] - box[0]) if vt else (box[3] - box[1])), vert=vt)
-            # 1.6.2: 도형(테두리 상자) 안의 글이면 도형 안쪽 전체를 지운다 — 글자 인식이 낱말로 읽지 못한 글머리 기호(•)·점이
+            # 1.6.5: 도형(테두리 상자) 안의 글이면 도형 안쪽 전체를 지운다 — 글자 인식이 낱말로 읽지 못한 글머리 기호(•)·점이
             # 남아 번역문과 겹쳤다(2026-12-09 임상 논문 흐름도). 안쪽(room)은 테두리 안으로 들여 잡은 영역이라 테두리는 남는다.
             # 네모 도형이면 테두리 바로 안쪽(4화소 들여)까지, 아니면 글 자리(room)를 지운다.
             if s["ocr"].get("box") and s["ocr"].get("room") and not vt:
@@ -915,12 +943,13 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
     arch = font_archive(pl)
     fit_ocr(doc, pl, arch)
     cleaned = clean_images(doc, segs, {r["seg"]["id"] for rows in pl.values() for r in rows if r.get("changed") and r["seg"].get("ocr")})
-    report = {"placed": 0, "shrunk": [], "overflow": []}
+    report = {"placed": 0, "shrunk": [], "overflow": [], "overlap": []}
     for pno, page in enumerate(doc):
+        used: list[tuple[str, pymupdf.Rect]] = []  # 1.6.3: 이 쪽에 실제로 쓴 글 자리 — 덩어리끼리 겹치면 점검에 알린다
         rows = pl.get(pno) or []
         if not rows:
             continue
-        # 1.6.2: 지울 자리는 위아래로 글자 크기의 0.2배씩 좁힌다 — 줄 간격이 촘촘한 서식에서는 줄 상자끼리 겹쳐, 번역한 줄을 지우다
+        # 1.6.5: 지울 자리는 위아래로 글자 크기의 0.2배씩 좁힌다 — 줄 간격이 촘촘한 서식에서는 줄 상자끼리 겹쳐, 번역한 줄을 지우다
         # 바로 아래 번역하지 않은 줄('(A/C, No, Ext):')의 글자까지 지워졌다(2026-12-09 보험 증명서)
         rects = [pymupdf.Rect(r["seg"]["bbox"]) + (0.3, min(0.2 * r["seg"]["size"], 0.25 * pymupdf.Rect(r["seg"]["bbox"]).height),
                                                    -0.3, -min(0.2 * r["seg"]["size"], 0.25 * pymupdf.Rect(r["seg"]["bbox"]).height))
@@ -963,6 +992,14 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
                 spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
                                                    scale_low=0, rotate=r["seg"].get("rot", 0))
             report["placed"] += 1
+            room = pymupdf.Rect(r["room"])
+            if not r["seg"].get("rot") and spare > 0:
+                room.y1 = max(room.y0 + 1, room.y1 - spare)
+            for oid, orc in used:
+                ia = (room & orc)
+                if not ia.is_empty and ia.get_area() > 0.2 * min(room.get_area(), orc.get_area()):
+                    report["overlap"].append([oid, s["id"]])
+            used.append((s["id"], room))
             if spare < 0:
                 report["overflow"].append(r["seg"]["id"])
             elif scale < 0.97:

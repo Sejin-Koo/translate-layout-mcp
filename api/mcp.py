@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.6.2"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.6.5"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -120,7 +120,7 @@ TOOLS = [
         "description": (
             "번역문을 원문 자리에 넣어 파일을 만든다. PDF 원본: formats에 pdf(기본)·docx·pptx — Word·PPT는 쪽마다 글자를 지운 바탕 그림 위에 고칠 수 있는 글상자를 얹는다. "
             "Word·PPT·Excel·한글(HWPX)·HTML 원본: 같은 형식(표·그림·차트·서식 유지). 메일(.eml·Outlook .msg): 제목·본문만 바꾼 .eml(보낸·받는 사람·첨부 유지). 결과: 받기 주소(1시간, 게이트키 없이 — curl -sS -o 파일이름 \"url\"), "
-            "점검(번역문이 없는 덩어리, 숫자가 원문과 다른 덩어리, 태그 문제, 칸이 좁아 글자를 줄인 덩어리·넘친 덩어리)."),
+            "점검(번역문이 없는 덩어리, 숫자가 원문과 다른 덩어리, 태그 문제, 칸이 좁아 글자를 줄인 덩어리·넘친 덩어리, Word·PPT·Excel에서 원문의 밑줄·취소선·형광펜이 번역문에서 사라진 덩어리 format_lost — <cN> 태그를 같은 뜻의 낱말에 둘러 다시 넣으면 되살아남, PDF에서 번역문 자리가 서로 겹친 덩어리 쌍 pdf.overlap_pairs — 한 문장이 쪼개진 것이면 앞 덩어리에 이어지는 글까지 넣고 뒤 덩어리는 빈 글로 넣어 다시 만듦)."),
         "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {
             "doc_id": {"type": "string"},
             "formats": {"type": "array", "items": {"type": "string", "enum": ["pdf", "docx", "pptx", "xlsx", "hwpx", "eml", "html"]}},
@@ -539,7 +539,7 @@ def t_build(a):
         if kind == "pdf" and f == "pdf":
             out, rep = pdfx.build(data, segs, tr, lang)
             report["pdf"] = {"shrunk": len(rep["shrunk"]), "shrunk_ids": [x["id"] for x in rep["shrunk"] if x["scale"] < 0.8][:30],
-                             "overflow_ids": rep["overflow"][:30]}
+                             "overflow_ids": rep["overflow"][:30], "overlap_pairs": rep.get("overlap", [])[:30]}
             if stage:
                 store.put_bytes(f"stg:{doc_id}:pdf:{first:05d}", out)
                 continue
@@ -558,6 +558,9 @@ def t_build(a):
             out, rep = mail.build(data, kind, tr, lang)
         elif kind != "pdf" and f == kind:
             out, rep = ooxml.build(data, kind, tr, lang)
+            if rep.get("format_lost"):
+                # 원문의 밑줄·취소선·형광펜 등이 번역문에서 사라진 덩어리 — 원문의 <cN> 태그를 같은 뜻의 낱말에 둘러 다시 넣으면 되살아난다
+                report["format_lost"] = rep["format_lost"][:30]
         else:
             raise ValueError(f"{kind} 원본에서는 {f}를 만들 수 없습니다 — {OUT_FMT.get(kind, kind)}로 만듭니다")
         files.append(_store_out(doc_id, f, f"{stem}.{f}", out))
