@@ -155,42 +155,61 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
         "bbox": [round(v, 2) for v in bb], "size": size, "color": _hex(color), "bold": bold, "italic": ital,
         "lh": lh, "align": align, "colors": colors, "text": text, "chars": len(pt),
         "_lb": [list(l["bbox"]) for l in lines] if rot == 0 else [],
+        **({"base": round(max(lines[0]["spans"], key=lambda z: z["size"])["origin"][1] - bb.y0, 2)} if rot == 0 else {}),
     }
 
 
-def _decorations(page, segs):
-    """1.6.5: 밑줄·취소선(글 아래·가운데를 지나는 가는 선)을 덩어리에 '꾸밈'으로 적는다 — 선은 그림으로 남아 있어 번역문 길이·줄 수가
-    바뀌면 엉뚱한 자리에 가로줄이 남았다(2026-12-09 매매계약서 머리 '초안' 문구의 붉은 취소선). 만들 때 선을 지우고 글자 꾸밈으로 다시 그린다."""
+def _drawings(page) -> dict:
+    """1.6.6: 쪽의 그림 선·도형을 한 번에 모은다 — 가는 가로선(밑줄·취소선 후보), 세로선·상자 변, 범례 표시(작은 채운 네모),
+    글을 담는 닫힌 도형(원·둥근 상자·네모)."""
+    out = {"thin": [], "vert": [], "marks": [], "shapes": []}
     try:
         drs = page.get_drawings()
     except Exception:  # noqa: BLE001
-        return
-    thin, vert = [], []
+        return out
+    thin, vert = out["thin"], out["vert"]
+    pw = page.rect.width
     for dr in drs:
-        if dr.get("type") == "s" and len(dr.get("items", [])) >= 3:  # 테두리 상자·꺾인 선(설명 상자, 차트 괄호 화살표)의 한 변은 밑줄이 아니다
-            for it in dr["items"]:
+        items = dr.get("items", [])
+        kinds = {it[0] for it in items}
+        r0 = pymupdf.Rect(dr["rect"])
+        w = dr.get("width") or 0
+        if dr.get("fill") is not None and dr.get("type") in ("f", "fs"):
+            if "c" not in kinds and 2 <= r0.width <= 12 and 2 <= r0.height <= 12 and 0.6 <= r0.width / max(r0.height, 0.1) <= 1.6:
+                out["marks"].append(r0)
+            if r0.width >= 6 and r0.height >= 6 and r0.width < 0.5 * pw and ("c" in kinds or kinds <= {"re", "qu", "l"}):
+                out["shapes"].append((r0, "c" in kinds))
+        if dr.get("type") == "s" and len(items) >= 3:  # 테두리 상자·꺾인 선(설명 상자, 차트 괄호 화살표)의 한 변은 밑줄이 아니다
+            for it in items:
                 if it[0] == "l":
                     vert.append(pymupdf.Rect(it[1], it[2]).normalize() + (-1.5, -1.5, 1.5, 1.5))
                 elif it[0] == "re":
                     vert.append(pymupdf.Rect(it[1]) + (-1.5, -1.5, 1.5, 1.5))
             continue
-        for it in dr.get("items", []):
+        hw = max(0.3, w / 2)  # 선 굵기만큼 위아래로(지울 때 선 전체를 덮도록 — 굵기 2pt 밑줄이 남았다, Uber 머리글)
+        for it in items:
             if it[0] == "re":
                 r = pymupdf.Rect(it[1])
             elif it[0] == "l" and abs(it[1].y - it[2].y) < 0.5:
-                r = pymupdf.Rect(min(it[1].x, it[2].x), it[1].y - 0.3, max(it[1].x, it[2].x), it[1].y + 0.3)
+                r = pymupdf.Rect(min(it[1].x, it[2].x), it[1].y - hw, max(it[1].x, it[2].x), it[1].y + hw)
             elif it[0] == "l" and abs(it[1].x - it[2].x) < 0.5:
                 vert.append(pymupdf.Rect(it[1], it[2]).normalize() + (-1.5, -1.5, 1.5, 1.5))
                 continue
             else:
                 continue
-            if r.height <= 1.6 and r.width >= 6:
+            if r.height <= max(1.6, 2 * hw + 0.2) and r.width >= 6:
                 thin.append(r)
             elif r.width <= 1.6 and r.height >= 3:
                 vert.append(r + (-1.5, -1.5, 1.5, 1.5))
-    # 끝에 세로선이 붙은 가로선(상자의 아랫변)은 빼고
-    thin = [r for r in thin if not any(v.contains(pymupdf.Point(r.x0, (r.y0 + r.y1) / 2)) or v.contains(pymupdf.Point(r.x1, (r.y0 + r.y1) / 2))
-                                       for v in vert if v.height > 4 or v.width > 4)]
+    out["thin"] = [r for r in thin if not any(v.contains(pymupdf.Point(r.x0, (r.y0 + r.y1) / 2)) or v.contains(pymupdf.Point(r.x1, (r.y0 + r.y1) / 2))
+                                              for v in vert if v.height > 4 or v.width > 4)]
+    return out
+
+
+def _decorations(dw, segs):
+    """1.6.5: 밑줄·취소선(글 아래·가운데를 지나는 가는 선)을 덩어리에 '꾸밈'으로 적는다 — 선은 그림으로 남아 있어 번역문 길이·줄 수가
+    바뀌면 엉뚱한 자리에 가로줄이 남았다(2026-12-09 매매계약서 머리 '초안' 문구의 붉은 취소선). 만들 때 선을 지우고 글자 꾸밈으로 다시 그린다."""
+    thin = dw["thin"]
     if not thin:
         return
     for sg in segs:
@@ -214,39 +233,124 @@ def _decorations(page, segs):
             sg["deco_rects"] = [[round(v, 2) for v in r] for r in rects]
 
 
+def _in_shapes(dw, segs):
+    """1.6.6: 원·상자 같은 도형 한가운데에 놓인 한 줄 글은 번역문도 도형 가운데에 둔다 — 줄 시작점에서 왼쪽 맞춤으로 넣어 짧은 한글이
+    도형 왼쪽에 쏠렸다(2026-12-09 Uber 원형 항목, OECD 거품 차트 이름표). 자리는 그 줄 높이에서 도형의 폭(원은 그 높이의 현)."""
+    shapes = dw["shapes"]
+    if not shapes:
+        return
+    for sg in segs:
+        if sg.get("ocr") or sg.get("rot", 0) or sg.get("lh") is not None:
+            continue
+        b = pymupdf.Rect(sg["bbox"])
+        cx, cy = (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2
+        best = None
+        for r, curved in shapes:
+            if not (r.x0 - 1 <= cx <= r.x1 + 1 and r.y0 <= cy <= r.y1):
+                continue
+            if sg.get("region") and not curved:  # 표 칸 네모는 표 규칙에 맡긴다
+                continue
+            round_ = curved and 0.8 <= r.width / max(r.height, 0.1) <= 1.25  # 원(거품·원형 항목): 이름표가 조금 비껴 있어도 가운데로
+            if abs((r.x0 + r.x1) / 2 - cx) > max(2.0, (0.25 if round_ else 0.08) * r.width) or r.width < 0.5 * b.width \
+                    or r.height < 0.8 * b.height:
+                continue
+            if r.width > 8 * max(b.width, 1) or r.height > 12 * b.height:
+                continue
+            if best is None or r.get_area() < best[0].get_area():
+                best = (r, curved)
+        if best is None:
+            continue
+        r, curved = best
+        half = r.width / 2
+        if curved:  # 원·타원: 글 줄 가운데 높이에서의 현
+            k = (cy - (r.y0 + r.y1) / 2) / max(r.height / 2, 1)
+            half = half * max(0.0, 1 - k * k) ** 0.5
+        half = max(0.9 * half, 0.75 * b.width)  # 원보다 긴 이름표(원문도 원 밖으로 나옴)는 원문 폭의 1.5배까지
+        sg["align"] = "center"
+        sg["shape"] = [round((r.x0 + r.x1) / 2 - half, 2), round((r.x0 + r.x1) / 2 + half, 2)]
+
+
 def _col_align(segs):
-    """1.6.5: 한 줄짜리 표 칸은 줄이 하나라 정렬을 알 수 없어 늘 왼쪽으로 넣었다 — 오른쪽 맞춤 항목 이름('Never married'·'Married')
+    """1.6.5: 한 줄짜리 칸은 줄이 하나라 정렬을 알 수 없어 늘 왼쪽으로 넣었다 — 오른쪽 맞춤 항목 이름('Never married'·'Married')
     번역이 들쭉날쭉하고, 가운데 맞춤 머리칸('September 30,' / '2023')이 오른쪽으로 밀렸다(2026-12-09 임상 논문 표 1, Apple 손익계산서).
-    같은 열(오른쪽 끝이 같은 칸 셋 이상, 왼쪽 끝은 다름)이면 오른쪽, 바로 위아래 칸과 가운데가 같으면 가운데로 둔다."""
-    one = [s for s in segs if s["kind"] == "table" and s.get("lh") is None and s.get("rot", 0) == 0 and s["align"] == "left"]
-    by = {}
-    for s in one:
-        by.setdefault(s["page"], []).append(s)
-    for g in by.values():
-        for s in g:
-            b = s["bbox"]
-            col = sorted((o for o in g if abs(o["bbox"][2] - b[2]) < 1.0), key=lambda o: o["bbox"][1])
-            chain, cur = [], []  # 위아래로 이어진(줄 간격 2.5배 안) 칸끼리만 한 열로 본다 — 멀리 떨어진 우연한 끝 맞춤 제외
+    1.6.6: 표 칸만이 아니라 모든 한 줄 덩어리, 돌린 글(차트 가로축 이름표)까지 글 방향 좌표로 본다 — 오른쪽 맞춤 머리칸
+    'Adjusted / Comparable / Value', 가운데 맞춤 표 머리 세 줄(합의서), 축에 끝을 맞춘 세로 이름표(제조업 보고서)가 왼쪽으로 들어갔다.
+    · 오른쪽: 끝이 같은(1pt 안) 덩어리 셋 이상이 위아래로 이어지고(가로 글은 줄 간격 2.5배, 돌린 글은 4배 안) 시작이 다르며,
+      가로 글은 가장 짧은 것이 가장 긴 것의 75% 미만(문단을 줄마다 나눈 양쪽 맞춤 줄 제외). 돌린 글은 그 바로 다음 줄도 오른쪽.
+    · 가운데: 바로 위아래로 붙은(0.8배 안) 덩어리끼리 가운데가 같고(1.5pt 안) 폭이 다른 묶음 — 셋 이상, 또는 둘이고 둘 다 20자 이하."""
+    groups: dict = {}
+    for s in segs:
+        if s.get("ocr") or s.get("kind") == "figure_text":
+            continue
+        groups.setdefault((s["page"], s.get("rot", 0)), []).append(s)
+    for (_, rot), g in groups.items():
+        fb = {id(s): _frame(s["bbox"], rot) for s in g}
+        one = [s for s in g if s.get("lh") is None and s["align"] == "left"]
+        lim = 2.5 if rot == 0 else 4.0
+        for s in one:
+            f = fb[id(s)]
+            col = sorted((o for o in g if o.get("lh") is None and abs(fb[id(o)].x1 - f.x1) < 1.0), key=lambda o: fb[id(o)].y0)
+            chain, cur = [], []  # 위아래로 이어진 칸끼리만 한 열로 본다 — 멀리 떨어진 우연한 끝 맞춤 제외
             for o in col:
-                if cur and o["bbox"][1] - cur[-1]["bbox"][3] > 2.5 * s["size"]:
+                if cur and fb[id(o)].y0 - fb[id(cur[-1])].y1 > lim * s["size"]:
                     chain.append(cur)
                     cur = []
                 cur.append(o)
             chain.append(cur)
             mine = next(c for c in chain if s in c)
-            if len(mine) >= 3 and max(o["bbox"][0] for o in mine) - min(o["bbox"][0] for o in mine) > 3:
+            ws = [fb[id(o)].width for o in mine]
+            if len(mine) >= 3 and max(fb[id(o)].x0 for o in mine) - min(fb[id(o)].x0 for o in mine) > 3 \
+                    and (rot != 0 or min(ws) < 0.75 * max(ws)):
+                s["_r"] = True
+        for s in one:
+            if s.pop("_r", False):
                 s["align"] = "right"
-                continue
-            cx = (b[0] + b[2]) / 2
-            for o in g:
-                ob = o["bbox"]
-                if o is s or abs((ob[0] + ob[2]) / 2 - cx) >= 1.0 or abs((ob[2] - ob[0]) - (b[2] - b[0])) <= 3 \
-                        or max(s["chars"], o["chars"]) > 20:  # 짧은 머리칸끼리만 — 긴 항목 이름 둘의 가운데가 우연히 같았다(손익계산서)
+        if rot != 0:  # 돌린 이름표의 둘째 줄: 바로 앞 줄이 오른쪽 맞춤이면 같이 끝을 맞춘다(축 쪽으로)
+            for s in one:
+                if s["align"] != "left":
                     continue
-                gap = max(ob[1] - b[3], b[1] - ob[3])
-                if gap < 0.8 * s["size"]:
-                    s["align"] = "center"
-                    break
+                f = fb[id(s)]
+                for o in g:
+                    if o is s or o["align"] != "right" or o.get("lh") is not None:
+                        continue
+                    of = fb[id(o)]
+                    if -1 <= f.y0 - of.y1 <= 0.8 * s["size"] and f.x0 >= of.x0 - 1 and f.x1 <= of.x1 + 1:
+                        s["align"] = "right"
+                        break
+        # 가운데 묶음: 바로 아래 덩어리(가로로 겹침)와 가운데가 같으면 한 묶음(같은 높이의 다른 열 덩어리가 끼어도 열별로)
+        par = {id(o): id(o) for o in g}
+
+        def root(k):
+            while par[k] != k:
+                par[k] = par[par[k]]
+                k = par[k]
+            return k
+        for o in g:
+            f = fb[id(o)]
+            for q in g:
+                if q is o:
+                    continue
+                qf = fb[id(q)]
+                gap = qf.y0 - f.y1
+                if -0.4 * q["size"] <= gap < 0.8 * q["size"] and qf.y0 > f.y0 and min(qf.x1, f.x1) - max(qf.x0, f.x0) > 0 \
+                        and abs((qf.x0 + qf.x1) - (f.x0 + f.x1)) / 2 < max(1.5, 0.15 * q["size"]):  # 큰 글은 줄 끝 빈칸만큼 비껴 있음
+                    par[root(id(q))] = root(id(o))
+        comp: dict = {}
+        for o in g:
+            comp.setdefault(root(id(o)), []).append(o)
+        for run in comp.values():
+            ws = [fb[id(o)].width for o in run]
+            if len(run) < 2 or max(ws) - min(ws) <= 3:
+                continue
+            if len(run) == 2 and max(o["chars"] for o in run) > 20:
+                # 긴 줄 둘: 시작·끝이 모두 크게 다를 때만(손익계산서 'Selling, general …'/'Total operating expenses'는 가운데가
+                # 우연히 같았지만 들여쓰기 차이 18pt — 글자 2배, 폭의 13%)
+                fa, fb2 = fb[id(run[0])], fb[id(run[1])]
+                if min(abs(fa.x0 - fb2.x0), abs(fa.x1 - fb2.x1)) <= max(2.5 * run[0]["size"], 0.15 * max(ws)):
+                    continue
+            for o in run:
+                if o.get("lh") is None and o["align"] == "left":
+                    o["align"] = "center"
 
 
 def _table_like(b, page_rect=None) -> bool:
@@ -320,7 +424,7 @@ _BULLETS = set("•◦▪▫■□●○‣⁃∙·")
 _JOIN = {"and", "or", "of", "the", "a", "an", "for", "to", "in", "on", "by", "with", "from", "&", "&amp;", "-", "–"}
 
 
-def _row_items(lines, others=None) -> list[list[dict]]:
+def _row_items(lines, others=None, marks=None) -> list[list[dict]]:
     """1.6.5: 한 덩어리의 줄을 '이어지는 문단'과 '따로 놓인 항목'으로 가른다. 따로 놓인 항목(머리칸 아래 값, 항목 이름 목록,
     서식의 칸 이름, 주소 줄)을 한 덩어리로 두면 번역문이 한 문단으로 다시 흘러 원래 줄 자리와 어긋나고 이웃 글과 겹쳤다
     (2026-12-09 공개 예제 20개 — 청구서 머리칸, 임상 표 1의 항목 이름, 보험 증명서 칸 이름, 손익계산서 'Net sales:/Products').
@@ -393,7 +497,11 @@ def _row_items(lines, others=None) -> list[list[dict]]:
             out[-1].extend(cur[0])
             continue
         ctxt = "".join(sp["text"] for l in cur[0] for sp in l["spans"]).strip()
-        brk = (cf.y0 - pf.y1 > 0.9 * sz
+        # 1.6.6: 줄 바로 왼쪽에 범례 표시(작은 채운 네모)가 있으면 새 항목 — 범례 'Eastern … Asia (excl China and Japan)' 다음 줄
+        # 'Japan'이 앞 항목에 붙어, 번역문 '일본'이 윗줄 끝에 가고 일본 표시 옆은 비었다(2026-12-09 제조업 보고서 그림 2.8)
+        mk = rot == 0 and any(m.x1 <= cf.x0 + 1 and m.x1 >= cf.x0 - 2.5 * sz and cf.y0 - 1 <= (m.y0 + m.y1) / 2 <= cf.y1 + 1
+                              for m in (marks or []))
+        brk = (cf.y0 - pf.y1 > 0.9 * sz or mk
                or ctxt[:1] in _BULLETS  # 글머리 기호로 시작하는 줄은 새 항목
                or (ptxt.endswith(":") and not w[:1].islower())  # 소제목('Changes in current assets and liabilities:') 아래 항목
                or (ctxt.endswith(":") and mate(prev) and not mate(cur))  # 옆 칸 글이 붙은 행 다음의 소제목
@@ -544,10 +652,11 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
                     tab_blocks.append(b)
                     break
         allparts = [p for b in blocks for l in b.get("lines", []) for p in _split_line(l)]
+        dw = _drawings(page) if blocks else {"thin": [], "vert": [], "marks": [], "shapes": []}
         for rot, reg, gblocks in regions:
             pool = [l for b in gblocks for l in b["lines"] if _line_rot(l) == rot]
             for cl0 in _table_clusters(pool):
-                for cl in _row_items(cl0, allparts):
+                for cl in _row_items(cl0, allparts, dw["marks"]):
                     seg = _make_seg(cl, f"p{pno + 1}-{n + 1}", pno, "table", img_rects)
                     if seg:
                         seg["region"] = [round(v, 2) for v in reg]
@@ -556,12 +665,13 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
         for b in blocks:
             if b in tab_blocks:
                 continue
-            for ls in _row_items(b["lines"], allparts):
+            for ls in _row_items(b["lines"], allparts, dw["marks"]):
                 seg = _make_seg(ls, f"p{pno + 1}-{n + 1}", pno, "body", img_rects)
                 if seg:
                     n += 1
                     segs.append(seg)
-        _decorations(page, [x for x in segs if x["page"] == pno + 1])
+        _decorations(dw, [x for x in segs if x["page"] == pno + 1])
+        _in_shapes(dw, [x for x in segs if x["page"] == pno + 1])
     # 제목 추정: 본문 크기 중앙값보다 1.25배 이상 큰 덩어리
     wc = Counter()
     for sg in segs:
@@ -699,16 +809,23 @@ def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
     x0 = r.x0
     # 1.6.5: 오른쪽·가운데 맞춤 한 줄 표 칸은 칸 오른쪽 끝(가운데)을 지키고 왼쪽(양쪽)으로 넓힌다 — 칸 영역 오른쪽 끝까지 넓히면
     # 맞춤 기준이 옮겨져 번역문이 다른 열로 밀린다
-    if seg.get("region") and seg.get("lh") is None and seg.get("align") in ("right", "center"):
-        left = reg.x0 + 1
+    # 1.6.6: 표 밖 한 줄 글(머리칸·세로 이름표)도 같은 방식 — 왼쪽(양쪽) 한계는 칸 영역 또는 쪽 여백, 같은 줄 옆 글 앞까지
+    if seg.get("lh") is None and seg.get("align") in ("right", "center"):
+        left = reg.x0 + 1 if seg.get("region") else bound.x0 + 10
+        rlim = reg.x1 - 1 if seg.get("region") else bound.x1 - 10
         for _, f in fr:
-            if f.x1 <= r.x0 + 1 and min(f.y1, r.y1) - max(f.y0, r.y0) > 1:
-                left = max(left, f.x1 + 4)
+            if min(f.y1, r.y1) - max(f.y0, r.y0) > 1:
+                if f.x1 <= r.x0 + 1:
+                    left = max(left, f.x1 + 4)
+                elif f.x0 >= r.x1 - 1:
+                    rlim = min(rlim, f.x0 - 4)
         if seg["align"] == "right":
             x0, x1 = min(r.x0, left), r.x1 + 1
         else:
-            e = max(0.0, min(r.x0 - left, x1 - r.x1))
+            e = max(0.0, min(r.x0 - left, rlim - r.x1))
             x0, x1 = r.x0 - e, r.x1 + e
+    if seg.get("shape") and rot == 0:  # 도형 가운데 글(_in_shapes)
+        x0, x1 = seg["shape"][0], seg["shape"][1]
     y1 = max(r.y1, bottom) if seg.get("kind") != "header_footer" else r.y1 + 0.3 * seg["size"]
     if cap is not None:
         y1 = min(y1, cap - 0.5)
@@ -759,7 +876,22 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
                                  "html": to_html(s["text"], s.get("colors", {}), False, s["color"])})
                 continue
             body = to_html(t if changed else s["text"], s.get("colors", {}), keep_words and changed, s["color"])
-            rows.append({"seg": s, "room": _room(s, items, page.cropbox), "html": body, "css": _css(s), "changed": changed})
+            room = _room(s, items, page.cropbox)
+            if changed and s.get("base") is not None and not s.get("ocr") and not s.get("rot", 0):
+                # 1.6.6: 한글 글꼴은 글 상자 안에서 기준선이 원문(라틴 글꼴)보다 낮게 놓여, 표 행에서 번역문이 행 아래쪽에 붙어
+                # 보였다(Apple 현금흐름표 — 원문은 위아래 여백이 같음). 첫 줄 기준선을 원문 기준선에 맞추도록 자리 윗변을 올린다.
+                # 상자 안 한글 기준선 = (줄 간격/2 + 0.4) × 글자 크기(Noto Sans KR, 실측)
+                lhc = min(max(s.get("lh") or 1.2, 1.15), 1.9)
+                dy = s["base"] - (lhc / 2 + 0.4) * s["size"]
+                if dy < -0.3:
+                    top = room.y0 + max(dy, -0.45 * s["size"])
+                    sb = pymupdf.Rect(s["bbox"])
+                    for o in items:  # 바로 위 덩어리 글자와 닿지 않게(줄 간격이 촘촘한 서식 — 보험 증명서 '담당자/이름:')
+                        ob = o["bbox"]
+                        if o is not s and ob[3] <= sb.y0 + 0.5 * sb.height and min(ob[2], sb.x1) - max(ob[0], sb.x0) > 1:
+                            top = max(top, min(room.y0, ob[3] - 0.1 * s["size"]))
+                    room = pymupdf.Rect(room.x0, top, room.x1, room.y1)
+            rows.append({"seg": s, "room": room, "html": body, "css": _css(s), "changed": changed})
         if not all_text:  # PDF: 번역하지 않은 인식 글은 보이지 않는 글자 층으로(그림은 그대로, 찾기·복사만 되게)
             for s in items:
                 if s.get("ocr") and not (s["id"] in tr and _norm(tr[s["id"]]) != _norm(s["text"])):
@@ -968,6 +1100,23 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
                 page.add_redact_annot(rc, fill=False)
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                                   text=pymupdf.PDF_REDACT_TEXT_NONE)
+            # 1.6.6: 굵은 선(획 2pt — Uber 머리글 밑줄)은 위 방식으로 지워지지 않았다('닿은 선 지우기'는 쪽 바탕 네모까지 지움).
+            # 남은 선은 선 바로 위·아래의 바탕색으로 덮는다
+            for rc in deco:
+                try:
+                    band = (rc + (0, -2.5, 0, 2.5)) & page.rect
+                    pix = page.get_pixmap(clip=band, dpi=72, alpha=False)
+                    if pix.width < 1 or pix.height < 3:
+                        continue
+                    xs = range(0, pix.width, max(1, pix.width // 8))
+                    cols = [pix.pixel(x, 0) for x in xs] + [pix.pixel(x, pix.height - 1) for x in xs]
+                    c = Counter(cols).most_common(1)[0][0]
+                    line = [pix.pixel(x, pix.height // 2) for x in xs]
+                    if sum(1 for v in line if max(abs(a - b) for a, b in zip(v, c)) > 40) < 0.5 * len(line):
+                        continue  # 선이 이미 지워짐
+                    page.draw_rect(rc + (-0.8, -0.9, 0.8, 0.9), color=None, fill=tuple(v / 255 for v in c[:3]), overlay=True)
+                except Exception:  # noqa: BLE001
+                    pass
         for r in rows:
             s = r["seg"]
             if r.get("hidden"):  # 번역 안 한 인식 글: 보이지 않는 글자 층
