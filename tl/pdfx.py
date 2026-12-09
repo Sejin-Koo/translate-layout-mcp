@@ -169,6 +169,24 @@ def _table_like(b, page_rect=None) -> bool:
             if bb.height < 0.05 * page_rect.height:
                 return False
     fr = [(_frame(l["bbox"], _line_rot(l)), max(sp["size"] for sp in l["spans"])) for l in ls]
+    # 1.6.3: 문단 블록 안의 양쪽 맞춤 줄 — 낱말 사이가 크게 벌어진 줄을 PyMuPDF가 낱말마다 다른 줄로 주면, 그 줄 하나 때문에
+    # 문단 전체가 표가 되어 낱말마다 덩어리로 갈렸다(2026-12-09 논문 2쪽 'effects are mediated through anti-' — 번역문이 겹치고
+    # 낱말 조각이 따로 남음). 행 대부분이 블록 폭을 채운 한 줄이면 문단으로 본다(표의 행은 칸으로 나뉘어 블록 폭을 한 줄이 채우지 않음).
+    bx0, bx1 = min(f.x0 for f, _ in fr), max(f.x1 for f, _ in fr)
+    bw = bx1 - bx0
+    rows: list[list[int]] = []
+    for i, (f, s) in enumerate(fr):
+        cy = (f.y0 + f.y1) / 2
+        for r in rows:
+            g = fr[r[0]][0]
+            if abs((g.y0 + g.y1) / 2 - cy) < 0.5 * s:
+                r.append(i)
+                break
+        else:
+            rows.append([i])
+    full = sum(1 for r in rows if len(r) == 1 and fr[r[0]][0].width >= 0.9 * bw)
+    if bw > 0 and full >= 3 and full >= 0.6 * len(rows):
+        return False
     for i in range(len(fr)):
         for j in range(i + 1, len(fr)):
             a, sa = fr[i]
@@ -677,8 +695,9 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
     arch = font_archive(pl)
     fit_ocr(doc, pl, arch)
     cleaned = clean_images(doc, segs, {r["seg"]["id"] for rows in pl.values() for r in rows if r.get("changed") and r["seg"].get("ocr")})
-    report = {"placed": 0, "shrunk": [], "overflow": []}
+    report = {"placed": 0, "shrunk": [], "overflow": [], "overlap": []}
     for pno, page in enumerate(doc):
+        used: list[tuple[str, pymupdf.Rect]] = []  # 1.6.3: 이 쪽에 실제로 쓴 글 자리 — 덩어리끼리 겹치면 점검에 알린다
         rows = pl.get(pno) or []
         if not rows:
             continue
@@ -715,6 +734,14 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
                 spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
                                                    scale_low=0, rotate=r["seg"].get("rot", 0))
             report["placed"] += 1
+            room = pymupdf.Rect(r["room"])
+            if not r["seg"].get("rot") and spare > 0:
+                room.y1 = max(room.y0 + 1, room.y1 - spare)
+            for oid, orc in used:
+                ia = (room & orc)
+                if not ia.is_empty and ia.get_area() > 0.2 * min(room.get_area(), orc.get_area()):
+                    report["overlap"].append([oid, s["id"]])
+            used.append((s["id"], room))
             if spare < 0:
                 report["overflow"].append(r["seg"]["id"])
             elif scale < 0.97:
