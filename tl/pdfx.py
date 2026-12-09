@@ -473,8 +473,16 @@ def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
     else:
         bottom = bound.y1 - 20
         right = max([f.x1 for _, f in fr] + [r.x1])
+    # 1.6.4: 아래 덩어리가 이 덩어리 끝보다 조금 위에서 시작하면(문단 사이 상자가 글자 높이 때문에 몇 pt 겹침) '아래'로 보지 않아
+    # 자리가 쪽 아래 끝까지 늘어나고, 번역문이 다음 문단 위로 흘렀다(2026-12-09 논문 s13195-022-00973-1 2·4·6·7·9쪽).
+    # 줄 높이의 0.6배 안쪽에서 시작하는 덩어리도 아래 덩어리로 본다(자리는 자기 상자보다 줄이지 않음).
+    # 아래 덩어리가 이 상자 끝보다 위에서 시작하면(첨자·내림 글자로 상자 아래가 부풀어 있음) 자리 끝을 그 덩어리 바로 위로 줄인다.
+    near = max(1.0, 0.6 * seg.get("size", 10))
+    cap = None
     for _, f in fr:
-        if f.y0 >= r.y1 - 1 and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:
+        if f.y0 > r.y0 + 0.5 * r.height and f.y0 < r.y1 - 1 and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:
+            cap = min(cap if cap is not None else f.y0, f.y0)
+        if f.y0 >= r.y1 - near and f.y0 > r.y0 + 0.5 * r.height and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:
             bottom = min(bottom, f.y0 - (1 if seg.get("region") else 2))
     x1 = r.x1 + 1
     if seg.get("region") or (seg.get("lh") is None and seg.get("align") == "left"):
@@ -483,6 +491,8 @@ def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
                 right = min(right, f.x0 - 4)
         x1 = max(x1, right)
     y1 = max(r.y1, bottom) if seg.get("kind") != "header_footer" else r.y1 + 0.3 * seg["size"]
+    if cap is not None:
+        y1 = min(y1, cap - 0.5)
     if seg.get("lh") is None:
         y1 = max(y1, r.y0 + seg["size"] * 1.3)
     return _unframe(pymupdf.Rect(r.x0, r.y0, x1, y1), rot)
