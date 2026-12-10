@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.6.7"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.0"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -127,6 +127,7 @@ TOOLS = [
             "pages": {"type": "string", "description": "만들 쪽 범위(PDF만, 예: 1-2). 쪽이 많으면 나눠 만든다(한 번에 120쪽까지)"},
             "stage": {"type": "boolean", "description": "긴 PDF를 한 파일로 만들 때: pages 범위만 만들어 보관소에 쌓아 둔다(받기 주소 없음). 50쪽씩 차례로 부른 뒤 merge=true로 한 파일로 합친다"},
             "merge": {"type": "boolean", "description": "stage로 쌓아 둔 쪽 묶음을 쪽 순서대로 한 파일로 합쳐 만든다(formats는 stage 때와 같게)"},
+            "page_label": {"type": "string", "description": "PDF 원본→PDF: 쪽마다 여백에 원문 쪽 번호를 작게 적는다. {n}이 원문 쪽 번호로 바뀐다(예: '〔원문 {n}쪽〕'). 덩어리 번역문에 쪽 번호를 붙여 넣지 말고 이것을 쓴다 — 붙여 넣으면 머리말·제목과 겹친다"},
             "keep_hours": {"type": "integer", "description": "결과 파일만 이 시간(1~24) 동안 남기고 원본·덩어리·번역문은 바로 지운다 — 클라우드 번역처럼 나중에 doc_files로 받을 때. 이 뒤로는 고쳐 넣거나 다시 만들 수 없다"},
             "target_lang": {"type": "string"},
             "filename": {"type": "string", "description": "만들 파일 이름(확장자 빼고). 기본: 원래 이름_언어"}}},
@@ -537,7 +538,11 @@ def t_build(a):
     first = sel[0] if sel else 1
     for f in fmts:
         if kind == "pdf" and f == "pdf":
-            out, rep = pdfx.build(data, segs, tr, lang)
+            labels = None
+            if a.get("page_label"):
+                orig = sel or list(range(1, (m["pages"] or 0) + 1))
+                labels = {i: str(a["page_label"]).replace("{n}", str(p)) for i, p in enumerate(orig)}
+            out, rep = pdfx.build(data, segs, tr, lang, labels)
             report["pdf"] = {"shrunk": len(rep["shrunk"]), "shrunk_ids": [x["id"] for x in rep["shrunk"] if x["scale"] < 0.8][:30],
                              "overflow_ids": rep["overflow"][:30], "overlap_pairs": rep.get("overlap", [])[:30]}
             if stage:

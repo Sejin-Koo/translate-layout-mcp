@@ -110,7 +110,7 @@ def to_pptx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150, page
     prs.slide_width = Emu(int(pages[0]["w"] * EMU))
     prs.slide_height = Emu(int(pages[0]["h"] * EMU))
     blank = prs.slide_layouts[6]
-    al = {"left": PP_ALIGN.LEFT, "center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT}
+    al = {"left": PP_ALIGN.LEFT, "center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT, "justify": PP_ALIGN.JUSTIFY}
     for pg in pages:
         sl = prs.slides.add_slide(blank)
         # 슬라이드 크기는 하나뿐이라, 크기·방향이 다른 쪽은 비율을 지켜 가운데에 맞춘다
@@ -236,7 +236,7 @@ def to_docx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150, page
           'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
           'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
           'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"')
-    al = {"left": "left", "center": "center", "right": "right"}
+    al = {"left": "left", "center": "center", "right": "right", "justify": "both"}
     idx = 0
     for pi, pg in enumerate(pages):
         rid, _ = d.part.get_or_add_image(io.BytesIO(pg["bg"]))
