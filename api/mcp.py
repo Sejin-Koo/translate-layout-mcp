@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.1"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.2"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -87,6 +87,8 @@ TOOLS = [
             "ocr_engine": {"type": "string", "enum": ["prefer_google", "auto", "tesseract", "google"],
                            "description": "글자 없는 스캔 쪽·그림 파일의 글자 인식 엔진. prefer_google(기본): 이번 달 구글 5,000쪽(처음 1,000쪽 무료) 안이면 구글, 넘으면 무료 인식(tesseract — 한글 스캔 글자 8~10%를 틀리고 도표 글 상자를 놓쳐 번역에는 부족함). auto: 무료 인식 후 신뢰도 낮은 쪽만 구글. tesseract: 무료만. google: 구글만(5,000쪽에서 멈춤)"},
             "figures": {"type": "boolean", "description": "PDF 안 그림(도식·차트)의 글자도 인식해 번역할지(기본 true)"},
+            "doc_id": {"type": "string", "description": "reparse와 함께: 다시 나눌 문서"},
+            "reparse": {"type": "boolean", "description": "이미 연 PDF 문서(upload_id 또는 doc_id)의 글 덩어리를 지금 서버 판으로 다시 나눈다 — 넣어 둔 번역문은 옮겨 두고(갈렸던 덩어리가 하나로 합쳐지면 번역문도 이어 붙임), 그림 속 인식 글은 그대로 둔다. 서버가 문단 나누기를 고친 뒤 번역을 다시 하지 않고 새 배치로 만들 때"},
             "figure_engine": {"type": "string", "enum": ["prefer_google", "auto", "tesseract", "google"],
                               "description": "그림 속 글자 인식 엔진(기본 prefer_google — 이번 달 구글 5,000쪽 안이면 구글)"}}},
     },
@@ -286,6 +288,13 @@ def t_open(a):
     name = a.get("filename") or ""
     lang = (a.get("target_lang") or "ko").strip()
     uid = None
+    if a.get("reparse"):
+        did = a.get("doc_id")
+        if not did and a.get("upload_id"):
+            did = (store.get_json(f"up:{a['upload_id']}:doc") or {}).get("doc_id")
+        if not did:
+            raise ValueError("reparse는 앞서 연 문서의 doc_id(또는 그 upload_id)가 필요합니다")
+        return _reparse(did, _meta(did))
     if a.get("upload_id"):
         uid = a["upload_id"]
         prev = store.get_json(f"up:{uid}:doc")
@@ -408,6 +417,70 @@ def _open_note(ex, from_image):
         notes.append(f"글자 인식이 남았습니다(한 번에 {pdfx.OCR_CAP}건) — 같은 upload_id로 doc_open을 다시 부르면 이어서 인식합니다(넣어 둔 번역문은 그대로). "
                      f"ocr.not_done_pages가 없어질 때까지 되풀이하세요. 남은 쪽: {ex['ocr_not_done_pages'][:20]}")
     return " / ".join(notes) or None
+
+
+def _squash(t: str) -> str:
+    return re.sub(r"\s+", "", t or "")
+
+
+def _reparse(doc_id, m):
+    """1.7.2: 연 PDF의 글 덩어리를 지금 판으로 다시 나누고 넣어 둔 번역문을 옮긴다. 서버가 문단 잇기를 고쳐도 이미 연 문서는 예전
+    덩어리 그대로라, 고친 배치를 쓰려면 처음부터 다시 번역해야 했다(2026-12-10 중국어 논문 — 괄호로 시작하는 줄에서 문단이 갈림).
+    옮기는 규칙: 같은 쪽에 글이 같은 예전 덩어리가 있으면 그 번역문, 새 덩어리 안에 든 예전 덩어리 여럿을 이어 붙인 글이 새 덩어리
+    글과 같으면(빈칸 무시) 그 번역문들을 차례로 이어 붙인다. 그 밖(글이 달라진 덩어리)은 번역할 것으로 남긴다. 인식 덩어리는 그대로."""
+    if m["kind"] != "pdf":
+        raise ValueError("reparse는 PDF 문서만 됩니다")
+    data = store.get_bytes(f"src:{doc_id}")
+    if not data:
+        raise ValueError("원본이 만료됐습니다 — doc_open부터 다시 하세요")
+    old = _segs(doc_id)
+    tr = store.hgetall(f"tr:{doc_id}")
+    ex = _extract("pdf", data, None)
+    keep_ocr = [s for s in old if s.get("ocr")]
+    new = [s for s in ex["segments"] if not s.get("ocr")]
+    sep = "" if (m.get("lang") or "ko").lower()[:2] in ("zh", "ja") else " "
+    by_page: dict = {}
+    for s in old:
+        if not s.get("ocr"):
+            by_page.setdefault(s.get("page"), []).append(s)
+    ntr, moved, joined, left = {}, 0, 0, []
+    used = set()
+    for n in new:
+        cand = [o for o in by_page.get(n.get("page"), []) if o["id"] not in used]
+        same = next((o for o in cand if _squash(o["text"]) == _squash(n["text"])), None)
+        if same is not None:
+            used.add(same["id"])
+            if same["id"] in tr:
+                ntr[n["id"]] = tr[same["id"]]
+                moved += 1
+            continue
+        nb = n.get("bbox")
+        inside = [o for o in cand if nb and o.get("bbox") and nb[0] - 2 <= (o["bbox"][0] + o["bbox"][2]) / 2 <= nb[2] + 2
+                  and nb[1] - 2 <= (o["bbox"][1] + o["bbox"][3]) / 2 <= nb[3] + 2]
+        if inside and "".join(_squash(o["text"]) for o in inside) == _squash(n["text"]) and all(o["id"] in tr for o in inside):
+            ntr[n["id"]] = sep.join(tr[o["id"]].strip() for o in inside)
+            used.update(o["id"] for o in inside)
+            joined += 1
+        elif n["translate"] and n["kind"] != "header_footer" and any(o["id"] in tr for o in inside):
+            left.append(n["id"])  # 번역해 두었던 글이 다시 나뉘어 옮기지 못한 덩어리 — 다시 번역해야 함
+    for o in keep_ocr:
+        if o["id"] in tr:
+            ntr[o["id"]] = tr[o["id"]]
+    segs = new + keep_ocr
+    m["seg_n"] = store.put_bytes(f"seg:{doc_id}", json.dumps(segs, ensure_ascii=False).encode())
+    store.delete(f"tr:{doc_id}")
+    if ntr:
+        store.hset(f"tr:{doc_id}", ntr)
+    m["reparsed"] = int(time.time())
+    _touch(doc_id, m)
+    todo = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
+    rem = [s for s in todo if s["id"] not in ntr]
+    return {"doc_id": doc_id, "reparsed": True, "segments_before": len(old), "segments_now": len(segs),
+            "translations_moved": moved, "translations_joined": joined, "remaining_segments": len(rem),
+            "remaining_chars": sum(s["chars"] for s in rem), "retranslate_ids": left[:40],
+            "pages_with": _features("pdf", data, segs),
+            "next": "doc_segments(doc_id)로 남은 덩어리를 받으세요" if rem else "doc_build(doc_id)",
+            "note": "덩어리 id가 바뀌었습니다 — 예전 id로 doc_put 하지 마세요. 갈렸던 덩어리를 합친 번역문은 조각 번역문을 이어 붙인 것이라 이음매 문장을 한 번 확인하세요"}
 
 
 def _status(doc_id, m):
