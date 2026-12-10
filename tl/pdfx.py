@@ -410,7 +410,10 @@ def _join_paras(blocks) -> list:
                 if abs(pitch - p0) > 0.3 * s:
                     continue
                 colx0 = min(_x0(l) for l in al[1:])
-                if abs(_x0(lb) - colx0) > 1.0:
+                # 1.7.2: 여는 괄호로 시작하는 줄은 조판 프로그램마다 괄호를 내미는 폭이 달라(반 글자로 친 _x0와 2~3pt 차이) 문단이
+                # 괄호 줄에서 갈렸다(2026-12-10 중국어 논문 16쪽 '（score distillation…'·'（2024）') — 괄호 줄은 0.6글자까지 같은 단으로 본다
+                tol = 0.6 * s if _ltext(lb).lstrip()[:1] in _OPEN_P else 1.0
+                if abs(_x0(lb) - colx0) > tol:
                     continue
             elif not (-1.0 <= _x0(la) - _x0(lb) <= 3.5 * s):
                 continue
@@ -1262,7 +1265,7 @@ def _unframe(f, rot) -> pymupdf.Rect:
     return pymupdf.Rect(X0, Y0, X1, Y1)
 
 
-def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
+def _room(seg, segs_on_page, page_rect, imgs=()) -> pymupdf.Rect:
     """번역문이 들어갈 자리(글 방향 기준). 아래로는 바로 아래 덩어리 앞까지, 한 줄짜리 왼쪽 정렬 글과
     표 칸은 오른쪽으로 옆 덩어리(없으면 글 영역·표 끝) 앞까지 늘린다."""
     if seg.get("ocr", {}).get("room"):  # 그림 속 글: 도형 안쪽(또는 비어 있는 만큼 넓힌 글 상자)
@@ -1297,6 +1300,12 @@ def _room(seg, segs_on_page, page_rect) -> pymupdf.Rect:
             bottom = min(bottom, f.y0 - (1 if seg.get("region") else 2))
         if f.y0 > (r.y0 + r.y1) / 2 and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:  # 줄 상자가 살짝 겹쳐도 아래 줄로 본다
             nb = f.y0 if nb is None else min(nb, f.y0)
+    # 1.7.2: 아래가 그림이면 그림 윗변 앞까지만 — 글 덩어리만 보고 아래로 늘려 번역문이 길면 그림 위로 흘렀다(2026-12-10 중국어 논문
+    # 4·16·18쪽: 단 끝 문단 아래 그림 2·12·15). 글 덩어리 사이에 끼인 그림은 '바로 아래 덩어리'로 잡히지 않았다
+    for g in imgs:
+        f = _frame(g, rot)
+        if f.y0 >= r.y1 - near and f.y0 > r.y0 + 0.5 * r.height and min(f.x1, r.x1) - max(f.x0, r.x0) > 2:
+            bottom = min(bottom, f.y0 - 2)
     x1 = r.x1 + 1
     if seg.get("region") or (seg.get("lh") is None and seg.get("align") == "left"):
         for _, f in fr:
@@ -1363,6 +1372,11 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
     for pno, page in enumerate(doc):
         items = by_page.get(pno + 1, [])
         rows = []
+        pa = abs(page.rect) or 1.0
+        try:
+            imgs = [tuple(i["bbox"]) for i in page.get_image_info() if abs(pymupdf.Rect(i["bbox"]) & page.rect) > 0.01 * pa]
+        except Exception:
+            imgs = []
         for s in items:
             t = tr.get(s["id"])
             changed = t is not None and _norm(t) != _norm(s["text"])
@@ -1370,11 +1384,11 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
                 if s.get("kind") == "figure_text" and s.get("ocr", {}).get("room"):
                     # 1.4.0: 번역이 원문과 같은 그림 글('PI3K → Akt')도 후보로 — 이웃 글상자가 함께 줄어들면 같은 크기로 다시 써서
                     # 그것만 원래 크기로 남아 커 보이지 않게(fit_ocr이 쓸지 정한다)
-                    rows.append({"seg": s, "room": _room(s, items, page.cropbox), "css": _css(s), "changed": False, "same": True,
+                    rows.append({"seg": s, "room": _room(s, items, page.cropbox, imgs), "css": _css(s), "changed": False, "same": True,
                                  "html": to_html(s["text"], s.get("colors", {}), False, s["color"])})
                 continue
             body = to_html(t if changed else s["text"], s.get("colors", {}), keep_words and changed, s["color"])
-            room = _room(s, items, page.cropbox)
+            room = _room(s, items, page.cropbox, imgs)
             if changed and s.get("base") is not None and not s.get("ocr") and not s.get("rot", 0):
                 # 1.6.6: 한글 글꼴은 글 상자 안에서 기준선이 원문(라틴 글꼴)보다 낮게 놓여, 표 행에서 번역문이 행 아래쪽에 붙어
                 # 보였다(Apple 현금흐름표 — 원문은 위아래 여백이 같음). 첫 줄 기준선을 원문 기준선에 맞추도록 자리 윗변을 올린다.
