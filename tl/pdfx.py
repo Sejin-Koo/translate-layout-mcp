@@ -435,6 +435,43 @@ def _join_paras(blocks) -> list:
     return out
 
 
+_CAP_TAB = re.compile(r"^\s*(Table|TABLE|Tab\.|表)\s*[0-9０-９IVX]+", re.M)
+_CAP_FIG = re.compile(r"^\s*(Fig\.|Figure|FIGURE|图|図|圖|그림)\s*[0-9０-９]+", re.M)
+
+
+def page_features(data: bytes, segs: list[dict]) -> dict:
+    """1.7.0: 표·그림·수식이 있어 보이는 쪽(추정). '표·그림이 있는 쪽만 번역' 같은 요청에서 쪽을 고를 때 쓴다.
+    표: 표 제목 줄(Table N·表N)이 있고 가로세로 선이 3개 이상(booktabs 표는 3줄)이거나 표 칸 덩어리가 8개 이상(장 번호·제목 둘로 갈린 제목 칸 제외). 그림: 쪽 넓이 2% 넘는 그림, 그림 속 글
+    덩어리, 또는 그림 제목 줄(Fig. N·图N·図N)이 있는 쪽. 수식: 수식 덩어리(kind math)가 있는 쪽."""
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    tab, fig, mth = set(), set(), set()
+    cells: dict[int, int] = {}
+    for sg in segs:
+        if sg["kind"] == "table":
+            cells[sg["page"]] = cells.get(sg["page"], 0) + 1
+        elif sg["kind"] == "figure_text":
+            fig.add(sg["page"])
+        elif sg["kind"] == "math":
+            mth.add(sg["page"])
+    for i, pg in enumerate(doc):
+        n = i + 1
+        try:
+            txt = pg.get_text()
+            area = abs(pg.rect)
+            if any(abs(pymupdf.Rect(im["bbox"]) & pg.rect) > 0.02 * area for im in pg.get_image_info()):
+                fig.add(n)
+            if _CAP_FIG.search(txt):
+                fig.add(n)
+            if _CAP_TAB.search(txt):
+                lines = sum(1 for d in pg.get_drawings() for it in d["items"] if it[0] in ("l", "re"))
+                if lines >= 3 or cells.get(n, 0) >= 8:
+                    tab.add(n)
+        except Exception:
+            continue
+    return {"tables": sorted(tab), "figures": sorted(fig), "math": sorted(mth),
+            "note": "추정(표·그림 제목 줄, 그림, 선, 덩어리 종류) — 고른 쪽은 doc_segments(pages=…)로 내용을 보고 확인"}
+
+
 def open_doc(data: bytes, name: str = "") -> pymupdf.Document:
     return pymupdf.open(stream=data, filetype="pdf")
 

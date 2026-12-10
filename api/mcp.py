@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.0"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.1"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -76,7 +76,7 @@ TOOLS = [
         "name": "doc_open",
         "description": (
             "문서를 열어 번역할 글 덩어리를 꺼내 둔다. 파일은 upload_id(doc_upload로 올린 것)·source_url(공개 주소)·content_base64(작은 파일, 약 3MB까지) 중 하나로 준다. "
-            "결과: doc_id, 형식, 쪽 수, 덩어리 수·글자 수(번역할 것만), 종류별 개수, 글자 정보가 없는 쪽(scanned_pages). 문서는 3시간 동안 보관되고(쓸 때마다 연장) 그 뒤 자동 삭제된다. "
+            "결과: doc_id, 형식, 쪽 수, 덩어리 수·글자 수(번역할 것만), 종류별 개수, 글자 정보가 없는 쪽(scanned_pages), 표·그림·수식이 있어 보이는 쪽(pages_with — PDF, 추정).  문서는 3시간 동안 보관되고(쓸 때마다 연장) 그 뒤 자동 삭제된다. "
             "같은 upload_id로 다시 부르면 그 파일로 앞서 연 문서(넣어 둔 번역문 포함)를 그대로 돌려준다(reopened) — 끊긴 번역을 이어 할 때."),
         "inputSchema": {"type": "object", "properties": {
             "filename": {"type": "string"},
@@ -364,10 +364,20 @@ def t_open(a):
             "by_kind": kinds, "header_footer_segments": len(hf),
             "not_text": len([s for s in segs if not s["translate"]]),
             "scanned_pages": ex.get("scanned_pages") or [],
+            "pages_with": _features(kind, data, segs),
             "ocr": _ocr_summary(ex),
             "seconds": round(time.time() - t0, 1),
             "next": "doc_segments(doc_id)로 덩어리를 받아 번역한 뒤 doc_put으로 넣으세요",
             "note": _open_note(ex, from_image)}
+
+
+def _features(kind, data, segs):
+    if kind != "pdf":
+        return None
+    try:
+        return pdfx.page_features(data, segs)
+    except Exception:
+        return None
 
 
 def _ocr_summary(ex):
