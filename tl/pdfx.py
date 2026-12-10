@@ -1005,11 +1005,15 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
                 continue
             bb = pymupdf.Rect(img["bbox"])
             kx, ky = a.shape[1] / bb.width, a.shape[0] / bb.height
+            # 1.6.7: 같은 그림에 걸친 다른 덩어리의 줄 상자(배열 좌표) — 지울 때 이웃 글자를 도형으로 착각해 남기지 않게
+            allb = [((r.x0 - bb.x0) * kx, (r.y0 - bb.y0) * ky, (r.x1 - bb.x0) * kx, (r.y1 - bb.y0) * ky)
+                    for o in ss for r in (pymupdf.Rect(q) for q in o["ocr"]["lines"]) if (r & bb).get_area() > 0]
             for b in lines:
                 box = ((b.x0 - bb.x0) * kx, (b.y0 - bb.y0) * ky, (b.x1 - bb.x0) * kx, (b.y1 - bb.y0) * ky)
                 # 둘레 폭은 글자 높이 기준 — 세로로 돌린 줄은 상자 높이가 줄 길이라 짧은 변을 쓴다(1.4.0: 머리칸 짙은 바탕이 흰색으로 지워지던 문제)
                 vt = s.get("rot", 0) % 180 == 90
-                figtext.erase(a, box, pad=0.35 * ((box[2] - box[0]) if vt else (box[3] - box[1])), vert=vt)
+                figtext.erase(a, box, pad=0.35 * ((box[2] - box[0]) if vt else (box[3] - box[1])), vert=vt,
+                              others=[o for o in allb if o != box])
             # 1.6.5: 도형(테두리 상자) 안의 글이면 도형 안쪽 전체를 지운다 — 글자 인식이 낱말로 읽지 못한 글머리 기호(•)·점이
             # 남아 번역문과 겹쳤다(2026-12-09 임상 논문 흐름도). 안쪽(room)은 테두리 안으로 들여 잡은 영역이라 테두리는 남는다.
             # 네모 도형이면 테두리 바로 안쪽(4화소 들여)까지, 아니면 글 자리(room)를 지운다.

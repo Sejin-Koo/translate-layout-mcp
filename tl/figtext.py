@@ -250,8 +250,9 @@ def _long_runs(mask: np.ndarray, axis: int, minlen: float, lo: int = -1, hi: int
     return out if axis == 0 else out.T
 
 
-def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None) -> bool:
-    """상자 안의 글자 화소만 둘레 바탕색으로 바꾼다(제자리 수정). 선·도형 테두리는 색이 다르거나 상자 밖까지 곧게 이어져 남는다."""
+def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others=None) -> bool:
+    """상자 안의 글자 화소만 둘레 바탕색으로 바꾼다(제자리 수정). 선·도형 테두리는 색이 다르거나 상자 밖까지 곧게 이어져 남는다.
+    others: 같은 그림의 다른 글 줄 상자(배열 좌표) — 이웃 글자는 '밖에서 들어온 도형'으로 보지 않는다(1.6.7)."""
     x0, y0, x1, y1 = box
     # 1.4.0: 세로로 돌린 줄(상자가 가로보다 세로로 긺)은 짧은 변이 글자 높이이고, 줄 방향이 세로다
     if vert is None:
@@ -292,6 +293,51 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None) -> boo
     v = np.asarray(fg, float) - bg
     strong = (((blk.astype(float) - bg) @ v) / (float((v * v).sum()) or 1.0)) > 0.5
     m &= ~(k2[oy:oy + m.shape[0], ox:ox + m.shape[1]] & ~(strong & core))
+    # 1.6.7: 글 상자 안의 아주 옅은 글자 테두리(바탕과 채널 합 10~20 차이)도 지운다 — 남으면 번역문 옆에 영문 윤곽이 비쳐 보였다
+    t2 = np.zeros(m.shape, bool)
+    e = 0.15 * h
+    t2[max(0, int(y0 - bx[1] - e)):max(0, int(np.ceil(y1 - bx[1] + e))), max(0, int(x0 - bx[0] - e)):max(0, int(np.ceil(x1 - bx[0] + e)))] = True
+    m |= t2 & (dist > 10) & ~k2[oy:oy + m.shape[0], ox:ox + m.shape[1]]  # 긴 선(밑줄·표 선)은 남긴다
+    # 1.6.7: 글 상자 밖에서 들어온 도형·기호는 지우지 않는다 — 넓힌 상자(bx) 바깥에서 이어져 들어오는 진한 화소 덩어리(둥근 테두리,
+    # 글머리 막대, 이웃 글자)는 글 상자(box) 바깥쪽 부분을 남긴다. 둥근 이름표 테두리는 곧은 선이 아니고 사진 스캔에서는 기울어
+    # 위 '긴 선' 판정에 걸리지 않아 위아래 테두리가 지워졌다(2026-12-10 센서 카탈로그 '특징'·'사양' 제목).
+    # 글 상자 안의 화소는 그대로 지운다 — 표 선에 닿은 글자도 글자 부분은 사라진다.
+    ox2, oy2 = bx[0] - ex[0], bx[1] - ex[1]
+    d0 = (max(0, ox2 - 2), max(0, oy2 - 2), min(big.shape[1], ox2 + m.shape[1] + 2), min(big.shape[0], oy2 + m.shape[0] + 2))
+    bd = big[d0[1]:d0[3], d0[0]:d0[2]].copy()
+    for ob in others or ():  # 이웃 글 줄(조금 넓혀)은 지키지 않는다 — 촘촘한 표 머리칸에서 이웃 줄 글자가 남았다
+        oe = 0.25 * max(1.0, min(ob[2] - ob[0], ob[3] - ob[1]))
+        X0, Y0 = int(ob[0] - oe) - ex[0] - d0[0], int(ob[1] - oe) - ex[1] - d0[1]
+        X1, Y1 = int(np.ceil(ob[2] + oe)) - ex[0] - d0[0], int(np.ceil(ob[3] + oe)) - ex[1] - d0[1]
+        if X1 > 0 and Y1 > 0 and X0 < bd.shape[1] and Y0 < bd.shape[0]:
+            bd[max(0, Y0):Y1, max(0, X0):X1] = False
+    inner = np.zeros(bd.shape, bool)
+    inner[oy2 - d0[1]:oy2 - d0[1] + m.shape[0], ox2 - d0[0]:ox2 - d0[0] + m.shape[1]] = True
+    reach = bd & ~inner
+    if reach.any():
+        for _ in range(int(bd.shape[0] + bd.shape[1])):
+            g = reach.copy()
+            g[1:, :] |= reach[:-1, :]
+            g[:-1, :] |= reach[1:, :]
+            g[:, 1:] |= reach[:, :-1]
+            g[:, :-1] |= reach[:, 1:]
+            g[1:, 1:] |= reach[:-1, :-1]
+            g[:-1, :-1] |= reach[1:, 1:]
+            g[1:, :-1] |= reach[:-1, 1:]
+            g[:-1, 1:] |= reach[1:, :-1]
+            g &= bd
+            if (g == reach).all():
+                break
+            reach = g
+        rk = reach[oy2 - d0[1]:oy2 - d0[1] + m.shape[0], ox2 - d0[0]:ox2 - d0[0] + m.shape[1]]
+        r2 = rk.copy()  # 테두리 가장자리의 번진 화소까지
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            r2 |= np.roll(np.roll(rk, dy, 0), dx, 1)
+        tight = np.zeros(m.shape, bool)
+        tx0, ty0 = int(round(x0 - bx[0])), int(round(y0 - bx[1]))
+        tx1, ty1 = int(round(x1 - bx[0])), int(round(y1 - bx[1]))
+        tight[max(0, ty0):max(0, ty1), max(0, tx0):max(0, tx1)] = True
+        m &= ~(r2 & ~tight)
     # 채울 색: 둘레에서 바탕에 가까운 화소들의 평균 — 압축 그림은 바탕에 잔무늬가 있어 최빈값 한 색으로 칠하면 얼룩처럼 보인다
     # (글 상자 바깥 띠에서 — 상자 안은 글자 둘레 얼룩이 섞여 어둡다)
     exa = a[ex[1]:ex[3], ex[0]:ex[2]].astype(float)
