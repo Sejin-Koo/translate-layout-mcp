@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -14,7 +15,16 @@ from .markup import esc, plain, to_html
 FONT_DIR = str(Path(__file__).resolve().parents[1] / "fonts")
 LETTER = re.compile(r"[A-Za-zÀ-ɏͰ-ϿЀ-ӿ가-힣぀-ヿ一-鿿]")
 CJK = re.compile(r"[가-힣぀-ヿ一-鿿]")
-ONLY_REF = re.compile(r"^\s*(https?://\S+|www\.\S+|\S+@\S+\.\S+|doi:\s*\S+|10\.\d{4,}/\S+)\s*$", re.I)
+# 1.7.0: 수식 글꼴(TeX·newtx·STIX·Cambria Math 등)과 수식 기호
+MATH_FONT = re.compile(r"CMMI|CMSY|CMEX|CMBSY|CMMIB|MSAM|MSBM|EUFM|EUSM|EUEX|RSFS|rtx|txsy|txex|txmi|txsym|NewTX(?:MI|SY|EX)|"
+                       r"LMMath|Math|Symbol|STIX|MTSY|MTEX|MTMI|esint|wasy|stmary", re.I)
+MATH_CH = re.compile(r"[\u2200-\u22FF\u2A00-\u2AFF\u0391-\u03C9\u03D1-\u03F6\u2190-\u21FF\u27E8-\u27EF\u2016\u2032-\u2034"
+                     r"\u0300-\u036F=+\-<>()\[\]{}|/^_.,·∗*0-9¯ˆ˜′\s]")
+# TeX가 악센트를 낱자 앞 띄움 글자로 찍은 것('Clavi´e', 'G¨unther') — 합친 글자로
+_ACC = {"´": "\u0301", "`": "\u0300", "¨": "\u0308", "ˆ": "\u0302", "˜": "\u0303", "¸": "\u0327", "ˇ": "\u030C",
+        "˘": "\u0306", "˙": "\u0307", "˚": "\u030A"}
+_ACC_RE = re.compile("([" + "".join(_ACC) + r"])\s?([A-Za-z])")
+ONLY_REF = re.compile(r"^\s*(https?://[!-~]+|www\.[!-~]+|[!-~]+@[!-~]+\.[!-~]+|doi:\s*[!-~]+|10\.\d{4,}/[!-~]+)\s*$", re.I)  # 주소 글자만(띄어쓰기 없는 중국어 문장 통째 일치 방지)
 
 
 def _rgb(h: str) -> tuple:
@@ -33,6 +43,396 @@ def _style(span) -> tuple:
     ital = bool(f & 2) or bool(re.search(r"italic|oblique", name, re.I))
     sup = bool(f & 1)
     return (round(span.get("size", 0) * 2) / 2, span.get("color", 0), bold, ital, sup)
+
+
+_MATH_SYM = re.compile(r"[\u2200-\u22FF\u2A00-\u2AFF\u0391-\u03C9\u03D1-\u03F6\u2016\u2032-\u2034=]")
+
+
+_MATH_WORDS = {"softmax", "attn", "sigmoid", "tanh", "relu", "gelu", "topk", "concat", "layernorm", "norm", "argmax", "argmin",
+               "diag", "trace", "logit", "logits", "sign", "rank", "span", "sinh", "cosh", "arcsin", "arccos", "arctan", "mlp",
+               "head", "heads", "comp", "exp", "log", "max", "min", "sup", "inf", "lim"}
+
+
+def _mathy(sp) -> bool:
+    """1.7.0: 수식 조각 — 수식 글꼴이거나, 수식 기호가 들어 있고 수식에 쓰는 글자로만 된 조각."""
+    t = sp["text"].strip()
+    if not t:
+        return False
+    if MATH_FONT.search(sp.get("font", "")):
+        return True
+    return bool(_MATH_SYM.search(t)) and all(MATH_CH.match(c) or c.isalpha() and len(t) <= 3 for c in t)
+
+
+def _math_ratio(spans) -> float:
+    tot = sum(len(sp["text"].strip()) for sp in spans)
+    return sum(len(sp["text"].strip()) for sp in spans if _mathy(sp)) / tot if tot else 0.0
+
+
+def _dom(l) -> tuple:
+    """줄의 대표 글자 크기·굵기(글자 수 기준)."""
+    c = Counter()
+    for sp in l["spans"]:
+        t = sp["text"].strip()
+        if t:
+            c[(round(sp["size"] * 2) / 2, bool(sp.get("flags", 0) & 16) or bool(re.search(r"bold|black|heavy", sp.get("font", ""), re.I)))] += len(t)
+    return c.most_common(1)[0][0] if c else (0.0, False)
+
+
+def _ltext(l) -> str:
+    return "".join(sp["text"] for sp in l["spans"])
+
+
+def _fix_metrics(blocks) -> None:
+    """1.7.0: 글꼴 높이 정보가 부풀려진 PDF(중국 조판 프로그램 方正飞翔 등)는 줄 상자가 글자 크기의 2배를 넘어 위아래 줄과
+    겹쳤다 — 번역문 자리와 지울 자리가 이웃 줄까지 덮어 글이 겹쳐 찍혔다(2026-12-10 중국어 논문). 줄 상자가 글자 크기의 1.45배를
+    넘으면 기준선 기준으로(위 0.88배·아래 0.24배) 다시 잡는다."""
+    for b in blocks:
+        bb = None
+        for l in b["lines"]:
+            sps = [sp for sp in l["spans"] if sp["text"].strip()]
+            lb = pymupdf.Rect(l["bbox"])
+            if sps and _line_rot(l) == 0:
+                sz = max(sp["size"] for sp in sps)
+                if lb.height > 1.45 * sz:
+                    y0 = min(sp["origin"][1] - 0.88 * sp["size"] for sp in sps)
+                    y1 = max(sp["origin"][1] + 0.24 * sp["size"] for sp in sps)
+                    for sp in l["spans"]:
+                        r = pymupdf.Rect(sp["bbox"])
+                        sp["bbox"] = (r.x0, max(r.y0, sp["origin"][1] - 0.88 * sp["size"]), r.x1,
+                                      min(r.y1, sp["origin"][1] + 0.24 * sp["size"]))
+                    lb = pymupdf.Rect(lb.x0, max(lb.y0, y0), lb.x1, min(lb.y1, y1))
+                    l["bbox"] = tuple(lb)
+            bb = pymupdf.Rect(lb) if bb is None else bb | lb
+        if bb is not None:
+            b["bbox"] = tuple(bb)
+
+
+def _insert(host: list, add: list, m: pymupdf.Rect, mark: bool = True) -> list:
+    """조각(add, 자리 m)을 줄의 조각들(host) 사이 x 자리에 넣는다. 한 조각이 다른 조각 글('and  is the block') 안의 빈자리에
+    들어가면 그 빈칸에서 글을 나누고, 틈이 벌어진 곳에는 빈칸을 넣는다."""
+    allsp = [dict(sp, _math=True) if mark else dict(sp) for sp in add if sp["text"].strip()] + [dict(sp) for sp in host]
+    for _ in range(12):
+        done = True
+        for x in allsp:
+            r = pymupdf.Rect(x["bbox"])
+            t = x["text"]
+            if x.get("_math") or len(t) <= 2:
+                continue
+            inner = [y for y in allsp if y is not x and y["text"].strip()
+                     and r.x0 + 1 < (pymupdf.Rect(y["bbox"]).x0 + pymupdf.Rect(y["bbox"]).x1) / 2 < r.x1 - 1
+                     and pymupdf.Rect(y["bbox"]).width < 0.8 * r.width]
+            if not inner:
+                continue
+            yr = pymupdf.Rect(inner[0]["bbox"])
+            cx = (yr.x0 + yr.x1) / 2
+            gaps = [mm.start() for mm in re.finditer(r" {2,}", t)] or [mm.start() for mm in re.finditer(r" ", t)]
+            if not gaps:
+                continue
+            est = lambda k: r.x0 + r.width * (k + 0.5) / len(t)  # noqa: E731
+            k = min(gaps, key=lambda k: abs(est(k) - cx))
+            if abs(est(k) - cx) >= 3 * x["size"]:
+                continue
+            i0 = allsp.index(x)
+            allsp[i0:i0 + 1] = [dict(x, text=t[:k + 1], bbox=(r.x0, r.y0, max(r.x0, yr.x0 - 0.1), r.y1)),
+                                dict(x, text=" " + t[k + 1:].lstrip(), bbox=(min(r.x1, yr.x1 + 0.1), r.y0, r.x1, r.y1))]
+            done = False
+            break
+        if done:
+            break
+    sps = sorted(allsp, key=_sx0)
+    out, last = [], None
+    for sp in sps:
+        r = pymupdf.Rect(sp["bbox"])
+        if out and last is not None and r.x0 - last > 0.18 * sp["size"] \
+                and not out[-1]["text"].endswith(" ") and not sp["text"].startswith(" "):
+            sp = dict(sp, text=" " + sp["text"])
+        out.append(sp)
+        if sp["text"].strip():
+            last = r.x1
+    return out
+
+
+def _absorb_math(blocks) -> list:
+    """1.7.0: 문단 줄에 끼운 수식 조각을 그 줄에 되돌린다. 수식을 따로 찍는 PDF(TeX·Word 수식)는 'model size (N)'의 N,
+    'L(X) = CX X−αX' 같은 조각이 문단과 다른 블록·줄로 나와, 번역할 때 문단만 다시 흘려 넣으면 수식이 빠지거나('모델 크기( )')
+    따로 남은 수식 조각이 번역문과 겹쳤다(2026-12-10 영어 논문 4·7쪽).
+    글 줄(4자 이상 낱말 둘 이상, 또는 한중일 글자 넷 이상) 바로 옆·안의 조각(수식 글꼴·기호이거나, 4자 이상 낱말이 없는 40자 이하
+    조각)을 세로로 가장 가까운 글 줄에 x 순서로 넣는다 — 위·아래로 쌓인 첨자·분수 조각은 그 줄의 위·아래첨자가 된다. 조각을 넣으면
+    줄이 넓어지므로 이어진 조각까지 되풀이한다. 표로 보이는 블록과 문단 밖 수식(가운데 놓인 식)은 건드리지 않는다."""
+    def main(l):
+        t = _ltext(l)
+        return len(re.findall(r"[A-Za-z]{4,}", t)) + len(CJK.findall(t)) // 4 >= 1 and _math_ratio(l["spans"]) < 0.6
+
+    def piece(l):  # 수식 조각 — 표의 숫자 칸·인용 번호처럼 기울임·수식 기호가 없는 조각은 넣지 않는다
+        t = _ltext(l).strip()
+        if not t:
+            return False
+        if _math_ratio(l["spans"]) >= 0.6:
+            return True
+        return len(t) <= 40 and not re.search(r"[A-Za-z]{4,}|[가-힣぀-ヿ一-鿿]", t) and (
+            bool(_MATH_SYM.search(t)) or any(sp["text"].strip() and (sp.get("flags", 0) & 2 or re.search(r"ital|oblique", sp.get("font", ""), re.I))
+                                             and re.search(r"[A-Za-z]", sp["text"]) for sp in l["spans"]))
+
+    tab: set = set()
+    mains = [l for b in blocks if id(b) not in tab for l in b["lines"] if _line_rot(l) == 0 and _ltext(l).strip() and main(l)]
+    if not mains:
+        return blocks
+    mid = {id(l) for l in mains}
+    for L in mains:
+        L["_band"] = tuple(L["bbox"])
+    pieces = [l for b in blocks if id(b) not in tab for l in b["lines"]
+              if _line_rot(l) == 0 and id(l) not in mid and piece(l)]
+    moved = set()
+    for _ in range(8):
+        changed = False
+        for p_ in pieces:
+            if id(p_) in moved:
+                continue
+            m = pymupdf.Rect(p_["bbox"])
+            cy = (m.y0 + m.y1) / 2
+            best = None
+            for L in mains:
+                r = pymupdf.Rect(L["bbox"])
+                band = pymupdf.Rect(L["_band"])  # 세로 거리는 조각을 넣기 전 줄 자리로(넣은 첨자 때문에 줄이 위아래로 부푼 것 말고)
+                sz = _dom(L)[0] or 9
+                d = abs((band.y0 + band.y1) / 2 - cy)
+                hx = max(0.0, r.x0 - m.x1, m.x0 - r.x1)
+                if d > 0.9 * sz or hx > 1.5 * sz:
+                    continue
+                k = d + 0.5 * hx
+                if best is None or k < best[0]:
+                    best = (k, L)
+            if best is None:
+                continue
+            L = best[1]
+            out = _insert(L["spans"], p_["spans"], m)
+            L["spans"] = out
+            L["bbox"] = tuple(pymupdf.Rect(L["bbox"]) | m)
+            moved.add(id(p_))
+            changed = True
+        if not changed:
+            break
+    if not moved:
+        return blocks
+    res = []
+    for b in blocks:
+        b["lines"] = [l for l in b["lines"] if id(l) not in moved]
+        if b["lines"]:
+            bb = pymupdf.Rect(b["lines"][0]["bbox"])
+            for l in b["lines"][1:]:
+                bb |= pymupdf.Rect(l["bbox"])
+            b["bbox"] = tuple(bb)
+            res.append(b)
+    return res
+
+
+_OPEN_P = set("“‘「『（《〈【〔([")
+
+
+def _x0(l) -> float:
+    """줄 시작(여는 따옴표·괄호를 단 밖으로 내민 중국어·일본어 조판은 반 글자 안쪽으로 친다)."""
+    r = pymupdf.Rect(l["bbox"])
+    t = _ltext(l).lstrip()
+    return r.x0 + (0.5 * _dom(l)[0] if t[:1] in _OPEN_P else 0.0)
+
+
+def _sx0(sp) -> float:
+    """조각의 첫 글자 x(앞 빈칸을 뺀 시작 — 빈칸으로 시작하는 조각이 빈자리에 넣을 수식보다 앞에 정렬되지 않게)."""
+    r = pymupdf.Rect(sp["bbox"])
+    t = sp["text"]
+    n = len(t) - len(t.lstrip())
+    return r.x0 + (r.width * n / len(t) if t and n else 0.0)
+
+
+def _sx1(l) -> float:
+    """줄의 마지막 글자 끝 x(뒤 빈칸 제외)."""
+    r = pymupdf.Rect(l["bbox"])
+    sps = [z for z in l["spans"] if z["text"]]
+    if not sps:
+        return r.x1
+    z = max(sps, key=lambda q: pymupdf.Rect(q["bbox"]).x1)
+    t = z["text"]
+    n = len(t) - len(t.rstrip())
+    zr = pymupdf.Rect(z["bbox"])
+    return zr.x1 - (zr.width * n / len(t) if t and n else 0.0)
+
+
+def _gutter(items, a, c) -> bool:
+    """a 끝과 c 시작 사이가 단 사이 여백인가 — 위아래(40pt 안)에 a와 같은 곳에서 끝나는 줄과 c와 같은 곳에서 시작하는 줄이 함께 있으면."""
+    ax1, cx0 = a["r"].x1, c["r"].x0
+    ends = starts = False
+    for o in items:
+        if o is a or o is c or abs(o["y"] - a["y"]) > 40 or abs(o["y"] - a["y"]) < 0.3 * a["s"]:
+            continue
+        if abs(o["r"].x1 - ax1) < 1.5:
+            ends = True
+        if abs(o["r"].x0 - cx0) < 1.5:
+            starts = True
+        if ends and starts:
+            return True
+    return False
+
+
+def _rebuild_lines(blocks) -> list:
+    """1.7.0: 같은 기준선에서 서로 다른 블록으로 갈린 조각을 한 줄로 잇는다 — 수식을 끼운 표 제목('Table 1 … Here, k̄b = … for MoBA
+    and')이 낱말·수식 조각마다 다른 블록으로 나와 조각마다 번역·배치돼 뒤섞였다(2026-12-10 영어 논문 7쪽). 글끼리는 글자 0.6배
+    안, 수식 조각이 끼면 1.1배 안의 틈만 잇는다(두 단 사이 여백은 보통 글자 1.2배 이상)."""
+    items = []
+    for bi, b in enumerate(blocks):
+        for l in b["lines"]:
+            if _line_rot(l) == 0 and _ltext(l).strip():
+                cand = [z for z in l["spans"] if z["text"].strip() and not z.get("_math")] or [z for z in l["spans"] if z["text"].strip()]
+                sp = max(cand, key=lambda z: (round(z["size"], 1), len(z["text"].strip())))
+                items.append({"b": bi, "l": l, "y": sp["origin"][1], "s": sp["size"], "r": pymupdf.Rect(l["bbox"]),
+                              "w": {bi: len(re.findall(r"[A-Za-z가-힣぀-ヿ一-鿿]", _ltext(l)))},
+                              "m": _math_ratio(l["spans"]) >= 0.5 or (len(_ltext(l).strip()) <= 12 and not re.search(r"[A-Za-z]{4,}", _ltext(l)))})
+    if len(items) < 2:
+        return blocks
+    items.sort(key=lambda it: (it["y"], it["r"].x0))
+    gone = set()
+    for i, a in enumerate(items):
+        if id(a["l"]) in gone:
+            continue
+        while True:
+            best = None
+            for j in range(i + 1, len(items)):
+                c = items[j]
+                if c["y"] - a["y"] > 0.3 * a["s"]:
+                    break
+                if id(c["l"]) in gone or abs(c["y"] - a["y"]) > 0.3 * min(a["s"], c["s"]):
+                    continue
+                g = min(_sx0(z) for z in c["l"]["spans"] if z["text"].strip()) - _sx1(a["l"])
+                thr = (1.1 if (a["m"] or c["m"]) else 0.8) * max(a["s"], c["s"])
+                if not (a["m"] or c["m"]) and abs(a["s"] - c["s"]) > 0.6:
+                    continue
+                # 같은 기준선에서 겹치는 조각(첨자가 엇갈려 찍힌 'g1t, g2t, g3t')은 한 줄 — 기준선이 거의 같을 때만
+                if g < -1.0 and not (abs(c["y"] - a["y"]) <= 0.15 * a["s"] and c["r"].x1 > a["r"].x1):
+                    continue
+                if g <= thr and not _gutter(items, a, c) and (best is None or g < best[0]):
+                    best = (g, c)
+            if best is None:
+                break
+            g, c = best
+            a["l"]["spans"] = _insert(list(a["l"]["spans"]), [dict(z) for z in c["l"]["spans"]], c["r"], mark=False)
+            a["r"] = a["r"] | c["r"]
+            a["l"]["bbox"] = tuple(a["r"])
+            a["m"] = a["m"] and c["m"]
+            for k, v in c["w"].items():
+                a["w"][k] = a["w"].get(k, 0) + v
+            gone.add(id(c["l"]))
+    if not gone:
+        return blocks
+    # 이은 줄은 글자를 가장 많이 낸 블록에 둔다(수식 조각 블록에 문단 줄이 딸려 가 문단에서 빠지지 않게)
+    for a in items:
+        if id(a["l"]) in gone or len(a["w"]) < 2:
+            continue
+        home = max(a["w"], key=a["w"].get)
+        if home != a["b"] and a["w"][home] > 0:
+            blocks[a["b"]]["lines"] = [l for l in blocks[a["b"]]["lines"] if l is not a["l"]]
+            blocks[home]["lines"] = list(blocks[home]["lines"]) + [a["l"]]
+    res = []
+    for b in blocks:
+        b["lines"] = [l for l in b["lines"] if id(l) not in gone]
+        if b["lines"]:
+            bb = pymupdf.Rect(b["lines"][0]["bbox"])
+            for l in b["lines"][1:]:
+                bb |= pymupdf.Rect(l["bbox"])
+            b["bbox"] = tuple(bb)
+            res.append(b)
+    return res
+
+
+def _lbox(l) -> pymupdf.Rect:
+    """줄의 글자 자리(기준선 기준 — 넣은 첨자·수식 조각으로 부푼 상자 말고)."""
+    r = pymupdf.Rect(l["bbox"])
+    cand = [z for z in l["spans"] if z["text"].strip() and not z.get("_math")] or [z for z in l["spans"] if z["text"].strip()]
+    if not cand:
+        return r
+    sp = max(cand, key=lambda z: (round(z["size"], 1), len(z["text"].strip())))
+    y, sz = sp["origin"][1], sp["size"]
+    return pymupdf.Rect(r.x0, y - 0.8 * sz, r.x1, y + 0.2 * sz)
+
+
+# 줄 머리가 새 항목인 꼴: 대시 글머리('- '), 참고문헌 번호('[12] ')
+_NEW_ITEM = re.compile(r"^([-–*]\s|\[\d{1,3}\]\s)")
+# 항목 이름+쌍점('Employee ID: '·'关键词：') — 앞뒤 줄이 둘 다 이 꼴이면 서식 항목 목록(문장 속 'PaLM: …'은 뒤 줄만 해당)
+_LABEL = re.compile(r"^([A-Z][A-Za-z0-9 /#&().'-]{0,28}:\s|[\u4e00-\u9fff\u3040-\u30ff]{1,6}[：:])")
+# 문단이 아닌 줄: 세로줄(|)로 칸을 나눈 글자 표, 대시·등호를 늘어놓은 구분선
+_NOT_PROSE = re.compile(r"(^|\s)\|\s|[-=_~]{8,}")
+
+
+def _join_paras(blocks) -> list:
+    """1.7.0: 줄마다 따로 블록으로 나온 문단을 다시 잇는다. TeX(dvipdfmx) 일본어 논문·중국 조판 프로그램 논문은 PyMuPDF가 줄 하나를
+    블록 하나로 주어, 덩어리가 줄마다 갈렸다 — 번역도 줄 단위 조각으로 되고(문장이 줄 끝에서 끊긴 채 번역), 양쪽 맞춤 줄의 끝이
+    같아 '오른쪽 맞춤'으로 잘못 읽혀 번역문이 오른쪽·가운데로 쏠렸다(2026-12-10 일본어·중국어 논문).
+    잇는 조건: 같은 크기·굵기, 줄 사이가 글자 높이 0.95배 안이고 앞 줄 간격과 같음, 같은 단(왼쪽 끝이 같음 — 다음 줄이 들여 쓰면 새
+    문단), 앞 줄이 단 오른쪽 끝까지 참(짧게 끝난 줄은 문단 끝), 다음 줄이 글머리 기호로 시작하지 않음, 두 줄 다 표처럼 벌어진 틈이 없음."""
+    def lines(b):
+        return sorted([l for l in b["lines"] if _ltext(l).strip()], key=lambda l: pymupdf.Rect(l["bbox"]).y0)
+
+    # 단 오른쪽 끝: 같은 왼쪽 끝·같은 크기로 위아래 가까이 놓인 줄들의 가장 먼 오른쪽 끝(쪽 전체에서) — 한 줄짜리 블록끼리 비교하면
+    # 서식 항목 줄('Name: …'·'Employee ID: …')도 앞 줄이 더 길면 '꽉 찬 줄'로 보여 이어 붙였다(2026-12-10 경비보고서 회귀 시험)
+    allx = [(_x0(l), pymupdf.Rect(l["bbox"]).x1, _lbox(l).y0, _dom(l)[0]) for bk in blocks for l in bk["lines"]
+            if _line_rot(l) == 0 and _ltext(l).strip()]
+
+    def at_edge(la, lb, s) -> bool:
+        """앞 줄 끝이 단의 '공통 오른쪽 끝'(같은 왼쪽 끝·같은 크기 줄 셋 이상이 끝나는 자리)에 닿았는가. 한 단 논문은 단 끝,
+        두 단 논문은 왼쪽 단 끝·전체 폭 캡션 끝이 각각 공통 끝이 된다. 줄 끝 전각 쉼표(，)는 글자 상자가 반 칸 더 나가 0.75배까지 허용. 공통 끝이 없는 서식 항목 줄 목록은 잇지 않는다."""
+        x, y, e = _x0(lb), _lbox(lb).y0, pymupdf.Rect(la["bbox"]).x1
+        near = [q[1] for q in allx if -1.5 * s <= q[0] - x <= 3.5 * s and abs(q[3] - s) <= 0.6 and abs(q[2] - y) <= 40 * s]  # 들여 쓴 첫 줄 포함
+        return any(v - 1.0 * s <= e <= v + 0.75 * s and sum(abs(w - v) <= 0.5 * s for w in near) >= 3 for v in near)
+
+    out: list = []
+    for b in blocks:
+        bl = lines(b)
+        if not bl or any(_line_rot(l) != 0 for l in bl):
+            out.append(b)
+            continue
+        lb = bl[0]
+        fb = _lbox(lb)
+        sb, bb_ = _dom(lb)
+        best = None
+        for a in out:
+            al = lines(a)
+            if not al or any(_line_rot(l) != 0 for l in al):
+                continue
+            la = al[-1]
+            fa = _lbox(la)
+            sa, ba = _dom(la)
+            if abs(sa - sb) > 0.6 or ba != bb_ or not sa:
+                continue
+            s = sa
+            gap, pitch = fb.y0 - fa.y1, fb.y0 - fa.y0
+            if not (-0.35 * s <= gap <= 0.95 * s and 0 < pitch <= 2.0 * s):
+                continue
+            if len(al) >= 2:
+                p0 = fa.y0 - _lbox(al[-2]).y0
+                if abs(pitch - p0) > 0.3 * s:
+                    continue
+                colx0 = min(_x0(l) for l in al[1:])
+                if abs(_x0(lb) - colx0) > 1.0:
+                    continue
+            elif not (-1.0 <= _x0(la) - _x0(lb) <= 3.5 * s):
+                continue
+            colx1 = max([pymupdf.Rect(l["bbox"]).x1 for l in al] + [fb.x1])
+            if fa.x1 < colx1 - 1.0 * s or fa.width < 10 * s or not at_edge(la, lb, s):  # 짧은 줄끼리(표 항목 이름 목록)는 잇지 않는다
+                continue
+            if min(fa.x1, fb.x1) - max(fa.x0, fb.x0) < 0.5 * min(fa.width, fb.width):
+                continue
+            if _ltext(lb).strip()[:1] in _BULLETS or len(_split_line(la)) > 1 or len(_split_line(lb)) > 1:
+                continue
+            if _NEW_ITEM.match(_ltext(lb).strip()) or _NOT_PROSE.search(_ltext(la)) or _NOT_PROSE.search(_ltext(lb)) \
+                    or (_LABEL.match(_ltext(la).strip()) and _LABEL.match(_ltext(lb).strip())):
+                continue
+            if best is None or gap < best[0]:
+                best = (gap, a)
+        if best is None:
+            out.append(b)
+            continue
+        a = best[1]
+        a["lines"] = list(a["lines"]) + list(b["lines"])
+        a["bbox"] = tuple(pymupdf.Rect(a["bbox"]) | pymupdf.Rect(b["bbox"]))
+    return out
 
 
 def open_doc(data: bytes, name: str = "") -> pymupdf.Document:
@@ -101,11 +501,15 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
                     pass  # 1.3.4: 'CDR-\nSB'·'peptidase-\n4'처럼 하이픈이 낱말의 일부면 띄우지 않고 붙인다(전에는 'CDR- SB'로 넘어가 번역문에 그대로 남음)
                 elif last and not last.endswith(" ") and not (CJK.search(last[-1:]) and CJK.search(lsp[0]["text"][:1])):
                     out.append(" ")
-        base_y = _base_line(max(lsp, key=lambda z: z["size"])["origin"], rot)
+        cand = [z for z in lsp if z["text"].strip() and not z.get("_math")] or lsp
+        base_y = _base_line(max(cand, key=lambda z: (round(z["size"], 1), len(z["text"].strip())))["origin"], rot)
         for sp in lsp:
             st = _style(sp)
+            sub = False
             if not st[4] and sp["size"] < 0.8 * size and _base_line(sp["origin"], rot) < base_y - 0.12 * size:
                 st = st[:4] + (True,)
+            elif not st[4] and sp["size"] < 0.85 * size and _base_line(sp["origin"], rot) > base_y + 0.08 * size:
+                sub = True  # 1.7.0: 아래첨자(수식 D_q·C_X) — 전에는 표시하지 않아 'Dq'처럼 본문 글자로 붙었다
             txt = esc(sp["text"])
             if not sp["text"].strip():
                 out.append(txt)
@@ -113,6 +517,8 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
             wraps = []
             if st[4] and not base[4]:
                 wraps.append("sup")
+            elif sub:
+                wraps.append("sub")
             if st[2] and not bold:
                 wraps.append("b")
             if st[3] and not ital:
@@ -128,6 +534,8 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
         prev = lb if prev is None or abs(lb.y0 - prev.y0) >= 0.3 * size else prev | lb
     text = re.sub(r"</(\w+)>(\s*)<\1>", r"\2", "".join(out))  # 같은 서식이 이어진 조각을 합친다
     text = re.sub(r"[ \t]+\n", "\n", re.sub(r" {2,}", " ", text)).strip()
+    if _ACC_RE.search(text):
+        text = unicodedata.normalize("NFC", _ACC_RE.sub(lambda m: m.group(2) + _ACC[m.group(1)], text))
     bb = pymupdf.Rect(bbox) if bbox else pymupdf.Rect()
     if not bbox:
         for l in lines:
@@ -140,18 +548,53 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
     kind = kind_hint
     if kind == "body" and any(r.contains(bb) for r in img_rects):
         kind = "figure_text"
-    align = "left"
-    fl = [_frame(l["bbox"], rot) for l in lines]
+    align, indent = "left", 0.0
+    fl = []
+    for l in lines:  # 같은 줄에 이어진 조각은 한 줄로
+        f = _frame(l["bbox"], rot)
+        if fl and abs(f.y0 - fl[-1].y0) < 0.3 * size:
+            fl[-1] = fl[-1] | f
+        else:
+            fl.append(f)
     if len(fl) >= 2:
         xs0, xs1 = [r.x0 for r in fl], [r.x1 for r in fl]
         cx = [(a + c) / 2 for a, c in zip(xs0, xs1)]
+        rest0 = xs0[1:]
+        # 1.7.0: 첫 줄 들여쓰기만 다른 양쪽 맞춤 문단(줄 끝이 같음)을 '오른쪽 맞춤'으로 읽어 번역문이 오른쪽·가운데로 쏠렸다
+        # (2026-12-10 세 논문). 오른쪽 맞춤은 첫 줄을 뺀 줄들의 시작이 들쭉날쭉할 때만(두 줄이면 둘째 줄이 더 오른쪽에서 시작할 때)
+        ragged = (max(rest0) - min(rest0) > 3) if len(rest0) >= 2 else (xs0[1] > xs0[0] + 3)
         if max(xs0) - min(xs0) > 3 and max(cx) - min(cx) < 2:
             align = "center"
-        elif max(xs1) - min(xs1) < 1.5 and max(xs0) - min(xs0) > 3:
+        elif max(xs1) - min(xs1) < 1.5 and ragged:
             align = "right"
+        else:
+            # 양쪽 맞춤: 마지막 줄을 뺀 줄의 끝이 같고(1.5pt 안) 시작도 같음(첫 줄 들여쓰기는 따로) — 번역문도 양쪽 맞춤·들여쓰기로
+            full = fl[:-1]
+            w = max(r.width for r in fl)
+            tol = 0.6 * size if len(CJK.findall(pt)) > 0.3 * max(1, len(pt)) else 1.5  # 중국어·일본어 줄 끝 문장부호 내밀기
+            if (len(full) >= 2 or (len(full) == 1 and fl[0].width >= 0.85 * w and fl[0].width >= 12 * size)) \
+                    and max(r.x1 for r in full) - min(r.x1 for r in full) < tol \
+                    and (max(rest0) - min(rest0) < tol) and all(r.width >= 0.8 * w for r in full):
+                align = "justify"
+            if xs0[0] - min(rest0) > 0.5 * size and xs0[0] - min(rest0) < 4 * size and max(rest0) - min(rest0) < 1.5:
+                indent = round(xs0[0] - min(rest0), 1)
+    # 1.7.0: 수식 덩어리(수식 글꼴·기호가 절반 넘고, 수식 아닌 조각에 낱말이 없음)는 번역 대상에서 빼고 원래 그대로 둔다 —
+    # 수식 조각을 '번역'해 넣으면 본고딕 글자로 다시 찍혀 분수·첨자가 무너지고 원래 식과 겹쳤다(2026-12-10 영어 논문 표 1)
+    mr = _math_ratio(spans)
+    words = sum(len(re.findall(r"[A-Za-z]{4,}|[가-힣぀-ヿ一-鿿]", sp["text"])) for sp in spans if not _mathy(sp))
+    is_math = mr >= 0.5 and words == 0
+    if not is_math and not CJK.search(pt) and _MATH_SYM.search(pt):
+        # 식 칸('HEADi = Attn(XWQ i, XWK i, XWV i)', 'AttnSDPA = ∑ softmax(…)'): 기호가 있고 긴 낱말이 글자의 35% 미만
+        nosub = plain(re.sub(r"<(sup|sub)>.*?</\1>", " ", text))  # 첨자 글자는 낱말에서 뺀다('HEADi'·'XWiQ')
+        # 낱말: 앞뒤가 다른 로마자와 붙지 않은 '소문자 4자 이상(첫 글자만 대문자 허용)' — 'WqxiR'·'AttnMoBA' 같은 기호 묶음은 제외
+        lw = [w for w in re.findall(r"(?<![A-Za-z])[A-Z]?[a-z]{3,}(?![A-Za-z])", nosub) if len(w) >= 4 and w.lower() not in _MATH_WORDS]
+        is_math = sum(len(w) for w in lw) < 0.35 * max(1, len(re.sub(r"\s", "", pt))) and len(lw) <= 3
+    if is_math and kind == "body":
+        kind = "math"
     return {
         "id": sid, "page": pno + 1, "kind": kind, "rot": rot,
-        "translate": bool(LETTER.search(pt)) and not ONLY_REF.match(pt),
+        "translate": bool(LETTER.search(pt)) and not ONLY_REF.match(pt) and not is_math,
+        "nlines": len(fl), "indent": indent,
         "bbox": [round(v, 2) for v in bb], "size": size, "color": _hex(color), "bold": bold, "italic": ital,
         "lh": lh, "align": align, "colors": colors, "text": text, "chars": len(pt),
         "_lb": [list(l["bbox"]) for l in lines] if rot == 0 else [],
@@ -383,6 +826,17 @@ def _table_like(b, page_rect=None) -> bool:
     full = sum(1 for r in rows if len(r) == 1 and fr[r[0]][0].width >= 0.9 * bw)
     if bw > 0 and full >= 3 and full >= 0.6 * len(rows):
         return False
+    # 1.7.0: 낱말 사이만 벌어진 양쪽 맞춤 줄(틈이 모두 글자 1.2배 안이고 조각 대부분이 낱말)은 표가 아니다 — 한두 줄짜리 블록이면
+    # 위 규칙(3줄 이상)에 걸리지 않아 표 칸으로 낱말마다 갈렸다(2026-12-10 영어 논문 7쪽 'dependent scaling and modified …')
+    txt = ["".join(sp["text"] for sp in l["spans"]).strip() for l in ls]
+    gaps_ok = True
+    for r in rows:
+        xs = sorted(r, key=lambda k: fr[k][0].x0)
+        for a_, b_ in zip(xs, xs[1:]):
+            if fr[b_][0].x0 - fr[a_][0].x1 > 1.2 * fr[a_][1]:
+                gaps_ok = False
+    if gaps_ok and sum(1 for t in txt if re.search(r"[A-Za-z]{2,}|[가-힣぀-ヿ一-鿿]", t)) >= 0.7 * len(txt):
+        return False
     for i in range(len(fr)):
         for j in range(i + 1, len(fr)):
             a, sa = fr[i]
@@ -472,6 +926,8 @@ def _row_items(lines, others=None, marks=None) -> list[list[dict]]:
         f, sz = row[1], row[2]
         cy = (f.y0 + f.y1) / 2
         for o, t in oth:
+            if o.width >= 0.6 * W and not re.search(r"\d", t[:1]):  # 1.7.0: 옆 단의 본문 줄(중국어 한 줄은 30자 이하)은 옆 칸이 아니다
+                continue
             num = not re.search(r"[A-Za-z가-힣]{2,}", t) and re.search(r"\d", t)  # 숫자 칸은 멀리 떨어져 있어도 같은 행
             if t and len(t) <= 30 and abs((o.y0 + o.y1) / 2 - cy) <= 0.35 * sz and (o.x0 - f.x1 > 0.8 * sz or f.x0 - o.x1 > 0.8 * sz) \
                     and min(abs(o.x0 - f.x1), abs(f.x0 - o.x1)) < (80 if num else 20) * sz:
@@ -485,7 +941,9 @@ def _row_items(lines, others=None, marks=None) -> list[list[dict]]:
         return w, _frame(l["bbox"], rot).width * len(w) / max(1, len(t))
 
     def short(row):  # 세 낱말 이하의 짧은 줄(칸 이름·항목 이름)
-        return len("".join(sp["text"] for l in row[0] for sp in l["spans"]).split()) <= 3
+        t = "".join(sp["text"] for l in row[0] for sp in l["spans"])
+        # 1.7.0: 띄어쓰기가 없는 중국어·일본어 문단 줄은 '세 낱말 이하'로 세져, 'LLM 和LVM…'처럼 대문자로 시작하는 줄에서 문단이 갈렸다
+        return len(t.split()) <= 3 and len(CJK.findall(t)) <= 8
 
     out = [list(rows[0][0])]
     for prev, cur in zip(rows, rows[1:]):
@@ -608,6 +1066,8 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
         infos = [i for i in page.get_image_info(hashes=True) if pymupdf.Rect(i["bbox"]).get_area() > 0.02 * area]
         img_rects = [pymupdf.Rect(i["bbox"]) for i in infos]
         blocks = [b for b in d["blocks"] if b.get("type") == 0]
+        _fix_metrics(blocks)
+        blocks = _join_paras(_rebuild_lines(_absorb_math(_rebuild_lines(blocks))))
         all_lines = [l for b in blocks for l in b["lines"] if any(sp["text"].strip() for sp in l["spans"])]
         # 1.6.5: 스캔 그림 위에 보이지 않는 글자 층(이전 글자 인식 결과)만 있는 쪽은 스캔 쪽으로 다룬다 — 그 글자 층을 번역해
         # 넣으면 그림 속 원래 글자를 지우지 못해 번역문과 원문 그림이 겹쳤다(2026-12-09 1099-B 서식). 글자 층은 품질도 낮다.
@@ -679,7 +1139,7 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
             wc[sg["size"]] += sg["chars"]
     med = wc.most_common(1)[0][0] if wc else 10
     for s in segs:
-        if s["kind"] == "body" and s["size"] >= 1.2 * med and s["chars"] < 400:
+        if s["kind"] == "body" and s["size"] >= 1.2 * med and s["chars"] < 200 and s.get("nlines", 1) <= 3:
             s["kind"] = "heading"
     _col_align(segs)
     for x in segs:
@@ -852,7 +1312,8 @@ def _css(s, size: float | None = None) -> str:
     return CSS_BASE + (
         f"p {{font-size:{round(size or s['size'], 2)}pt; line-height:{lh}; color:{s['color']}; text-align:{s['align']};"
         f"{'font-weight:bold;' if s['bold'] else ''}{'font-style:italic;' if s['italic'] else ''}"
-        f"{'text-decoration:' + s['deco'] + ';' if s.get('deco') else ''}}}")
+        f"{'text-decoration:' + s['deco'] + ';' if s.get('deco') else ''}"
+        f"{'text-indent:' + str(s['indent']) + 'pt;' if s.get('indent') else ''}}}")
 
 
 def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all_text: bool = False) -> dict:
@@ -1046,11 +1507,11 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
     return done
 
 
-def font_archive(pl: dict) -> pymupdf.Archive:
+def font_archive(pl: dict, extra: str = "") -> pymupdf.Archive:
     """쓰는 글자만 남긴 글꼴로 — 원본 글꼴(6MB)을 넣는 횟수만큼 메모리가 늘어 함수가 죽는 것을 막는다."""
     import tempfile
     from fontTools import subset
-    chars = set("0123456789 .,-–—()[]%")
+    chars = set("0123456789 .,-–—()[]%" + extra)
     for rows in pl.values():
         for r in rows:
             chars.update(plain(r["html"]) if not r.get("hidden") else plain(r["seg"]["text"]))
@@ -1072,11 +1533,29 @@ def font_archive(pl: dict) -> pymupdf.Archive:
     return arch
 
 
-def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = "ko") -> tuple[bytes, dict]:
-    """번역문을 원문 자리에 넣은 PDF와 점검 결과."""
+def _draw_label(page, text: str, arch) -> bool:
+    """1.7.0: 쪽 표시(예: '〔원문 7쪽〕')를 글이 없는 여백(위 오른쪽 → 아래 오른쪽 → 위 왼쪽 → 아래 왼쪽)에 작게 쓴다.
+    번역하는 쪽이 첫 덩어리 앞에 붙여 넣으면 머리말 글과 겹치거나 제목 줄이 밀렸다(2026-12-10 중국어 논문 머리말 'Vol. 30…')."""
+    w, h = page.rect.width, page.rect.height
+    used = [pymupdf.Rect(b[:4]) for b in page.get_text("blocks")] + [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
+    tw = 7.5 * 0.62 * len(text) + 6
+    for r, al in ((pymupdf.Rect(w - 12 - tw, 6, w - 12, 17), "right"), (pymupdf.Rect(w - 12 - tw, h - 17, w - 12, h - 6), "right"),
+                  (pymupdf.Rect(12, 6, 12 + tw, 17), "left"), (pymupdf.Rect(12, h - 17, 12 + tw, h - 6), "left")):
+        if any((r & u).get_area() > 0 for u in used):
+            continue
+        page.insert_htmlbox(r, f"<p>{esc(text)}</p>", css=CSS_BASE + f"p{{font-size:7.5pt;color:#2E5A88;text-align:{al};}}", archive=arch)
+        return True
+    page.insert_htmlbox(pymupdf.Rect(w - 12 - tw, 2, w - 12, 12), f"<p>{esc(text)}</p>",
+                        css=CSS_BASE + "p{font-size:7pt;color:#2E5A88;text-align:right;}", archive=arch)
+    return False
+
+
+def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = "ko",
+          labels: dict[int, str] | None = None) -> tuple[bytes, dict]:
+    """번역문을 원문 자리에 넣은 PDF와 점검 결과. labels = {쪽 번호(0부터): 쪽 표시 글}."""
     doc = open_doc(data)
     pl = plan(doc, segs, tr, target_lang)
-    arch = font_archive(pl)
+    arch = font_archive(pl, "".join((labels or {}).values()))
     fit_ocr(doc, pl, arch)
     cleaned = clean_images(doc, segs, {r["seg"]["id"] for rows in pl.values() for r in rows if r.get("changed") and r["seg"].get("ocr")})
     report = {"placed": 0, "shrunk": [], "overflow": [], "overlap": []}
@@ -1157,6 +1636,9 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
                 report["overflow"].append(r["seg"]["id"])
             elif scale < 0.97:
                 report["shrunk"].append({"id": r["seg"]["id"], "scale": round(scale, 2)})
+    for pno, lab in (labels or {}).items():
+        if lab and 0 <= pno < len(doc):
+            _draw_label(doc[pno], lab, arch)
     report["same_as_source"] = sum(1 for s in segs if s["id"] in tr and _norm(tr[s["id"]]) == _norm(s["text"]))
     doc.subset_fonts()
     return doc.tobytes(garbage=4, deflate=True), report

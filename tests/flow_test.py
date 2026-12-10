@@ -56,7 +56,7 @@ while True:
     n += 1
 print("put calls", n, "remaining", pr["remaining_segments"], "num_mismatch", len(pr["number_mismatch"]))
 fmts = sys.argv[2].split(",") if len(sys.argv) > 2 else None
-b = call("doc_build", {"doc_id": doc, **({"formats": fmts} if fmts else {}), **({"pages": sys.argv[3]} if len(sys.argv) > 3 else {})})
+b = call("doc_build", {"doc_id": doc, **({"formats": fmts} if fmts else {}), **({"pages": sys.argv[3]} if len(sys.argv) > 3 else {}), **({"page_label": sys.argv[4]} if len(sys.argv) > 4 else {})})
 print("check", json.dumps(b["check"], ensure_ascii=False)[:600])
 for f in b["files"]:
     urls = f["part_urls"] or [f["url"]]
