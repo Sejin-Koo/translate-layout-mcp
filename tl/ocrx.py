@@ -121,6 +121,36 @@ def _split_columns(lines):
     return out
 
 
+# 1.6.7: 줄 앞의 세로 막대 글머리(|·▌ 등)는 글이 아니라 그림이다 — 인식이 낱말 '|'로 읽으면 번역문에 '|'가 글자로 다시 찍히고
+# 원래 굵은 막대는 지워져 가늘고 흐린 막대로 바뀌었다(2026-12-10 센서 카탈로그). 첫 낱말이 막대 꼴이면 줄에서 떼어 그림에 남긴다.
+_BAR = set("|¦│┃▌▍▎▏ㅣ")
+
+
+def _strip_bar(l):
+    """가로쓰기 좌표의 줄(l)에서 맨 앞 세로 막대 낱말을 뗀다. 떼지 않으면 그대로 돌려준다."""
+    ws = sorted((w for w in (l.get("words") or []) if w.get("bbox")), key=lambda w: w["bbox"]["x0"])
+    if len(ws) < 2:
+        return l
+    w0, w1 = ws[0], ws[1]
+    t = (w0.get("text") or "").strip()
+    b = w0["bbox"]
+    h = max(1.0, b["y1"] - b["y0"])
+    if not (t in _BAR or (t in ("I", "l", "1") and (w0.get("conf") or 100) < 60)):
+        return l
+    if (b["x1"] - b["x0"]) > 0.6 * h or (w1["bbox"]["x0"] - b["x1"]) < 0.15 * h or not LETTER.search(w1.get("text") or ""):
+        return l
+    txt = (l.get("text") or "").lstrip()
+    if not txt.startswith(t):
+        return l
+    o = dict(l)
+    o["_bar"] = True  # 막대가 붙은 줄은 새 항목의 첫 줄 — 윗줄 덩어리에 잇지 않는다(_group)
+    o["words"] = ws[1:]
+    o["text"] = txt[len(t):].lstrip()
+    o["bbox"] = {"x0": min(w["bbox"]["x0"] for w in ws[1:]), "y0": min(w["bbox"]["y0"] for w in ws[1:]),
+                 "x1": max(w["bbox"]["x1"] for w in ws[1:]), "y1": max(w["bbox"]["y1"] for w in ws[1:])}
+    return o
+
+
 # ---- 글 방향(1.4.0, 2026-12-04): 구글 인식이 준 줄 방향 rot(0·90·180·270)대로 '가로쓰기 좌표'로 돌려 묶고, 다시 그림 좌표로 되돌린다
 # (pdfx._frame/_unframe과 같은 변환 — 읽는 방향 = x, 줄이 쌓이는 방향 = y). 그 전에는 쪽 안에서 90° 돌린 표의 세로 글을 가로 상자로 다뤄
 # 번역문이 들어가지 못하고, 지운 자리만 남아 표가 통째로 비었다(스캔 표 시험).
@@ -284,6 +314,7 @@ def _mark_bold(segs) -> None:
         grp = sorted(o["_tk"] for o in rows if abs(o["size"] - s["size"]) <= 0.15 * s["size"])
         if len(grp) >= 5 and s["_tk"] >= SCAN_BOLD * grp[len(grp) // 4]:
             s["bold"] = True
+    _style_bold(segs)
     for s in segs:
         s.pop("_tk", None)
 
@@ -316,7 +347,7 @@ def _group(lines, sparse, wf=None, sup=None):
         b = l["bbox"]
         h = b["y1"] - b["y0"]
         hit = None
-        for g in reversed(out):
+        for g in ([] if l.get("_bar") else reversed(out)):
             gb = g["box"]
             last = g["lines"][-1]["bbox"]
             ov = min(gb[2], b["x1"]) - max(gb[0], b["x0"])
@@ -346,7 +377,7 @@ def _group(lines, sparse, wf=None, sup=None):
         out.sort(key=lambda g: (g["box"][1], g["box"][0]))
         for a in out:
             for b in out:
-                if a is b:
+                if a is b or min(b["lines"], key=lambda l: l["bbox"]["y0"]).get("_bar"):
                     continue
                 A, B = a["box"], b["box"]
                 h = min(l["bbox"]["y1"] - l["bbox"]["y0"] for l in a["lines"] + b["lines"])
@@ -589,7 +620,8 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
     sx = clip.width / W
     sy = clip.height / (layout.get("height") or pix.height)
     if sparse:  # 숫자·기호뿐인 줄([13–15] 같은 인용 번호)도 도형 안 글의 일부로 함께 묶는다
-        lines = _split_columns([l for l in layout.get("lines") or [] if l.get("text", "").strip() and (l.get("conf") or 0) >= 40])
+        lines = _split_columns([_strip_bar(l) if int(l.get("rot") or 0) % 360 == 0 else l
+                                for l in layout.get("lines") or [] if l.get("text", "").strip() and (l.get("conf") or 0) >= 40])
         return _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n)
     allr = [l for l in layout.get("lines") or [] if l.get("text", "").strip() and (l.get("conf") or 0) >= 40]
     if layout.get("_az"):  # 1.6.0: Azure가 준 표 칸 영역으로 낱말을 칸마다 나눈다(구조는 Azure, 글자·위치는 구글)
@@ -604,7 +636,7 @@ def segments_from(page, pno, layout, clip: pymupdf.Rect, pix: pymupdf.Pixmap, ki
     except Exception:  # noqa: BLE001
         arr = None
     for rot in sorted({int(l.get("rot") or 0) % 360 for l in raw}):
-        fl = [_to_frame(l, rot) for l in raw if int(l.get("rot") or 0) % 360 == rot]
+        fl = [_strip_bar(_to_frame(l, rot)) for l in raw if int(l.get("rot") or 0) % 360 == rot]
         sup = [_to_frame(l, rot) for l in allr if not LETTER.search(l["text"]) and int(l.get("rot") or 0) % 360 == rot]
         cl = [l for l in fl if l.get("cell")]  # 칸이 정해진 줄은 자체 나누기·잇기를 거치지 않는다
         fl = _split_gutters(_split_columns(_join_frags([l for l in fl if not l.get("cell")])), sup)
@@ -827,6 +859,76 @@ def _segs_rot(page, pno, layout, clip, pix, kind, lines, rot, segs, n, W, Hh, sx
     return segs, n
 
 
+def _chroma(h) -> int:
+    try:
+        v = [int(h[i:i + 2], 16) for i in (1, 3, 5)]
+    except (TypeError, ValueError):
+        return 0
+    return max(v) - min(v)
+
+
+def _hue_d(a, b) -> float:
+    """두 색의 색상(hue) 차이(도). 사진 스캔은 같은 빨강도 밝기가 크게 달라(#8E444E·#5E2329) 채널 차이로는 같은 색으로 묶이지 않는다."""
+    import colorsys
+    try:
+        ha = colorsys.rgb_to_hsv(*(int(a[i:i + 2], 16) / 255 for i in (1, 3, 5)))[0] * 360
+        hb = colorsys.rgb_to_hsv(*(int(b[i:i + 2], 16) / 255 for i in (1, 3, 5)))[0] * 360
+    except (TypeError, ValueError):
+        return 999.0
+    d = abs(ha - hb) % 360
+    return min(d, 360 - d)
+
+
+def _same_ink(a, b, gray: int = 90) -> bool:
+    """같은 글자색으로 볼까 — 둘 다 무채색이면 밝기(채널 차 합 gray 미만), 둘 다 유채색이면 색상 차 25도 미만. 섞이면 다른 색."""
+    ca, cb = _chroma(a) >= 40, _chroma(b) >= 40
+    if ca != cb:
+        return False
+    return _hue_d(a, b) < 25 if ca else _hexd(a, b) < gray
+
+
+def _style_sizes(segs) -> set:
+    """1.6.7: 색이 있는(회색·검정이 아닌) 한 줄짜리 글이 같은 색으로 둘 이상이면 제목류로 보고 그끼리 크기·굵기를 맞춘다.
+    본문 크기 맞추기에서는 뺀다 — 같은 모양의 빨간 제목 넷 중 꼬리 글자(p) 있는 'Applications'만 본문 크기로 줄고 'Features'는
+    크게 남아 제목 크기가 들쭉날쭉했다(2026-12-10 센서 카탈로그). 맞춘 덩어리의 id 집합을 돌려준다."""
+    done: set = set()
+    one = [x for x in segs if "\n" not in x["text"] and not x.get("lh") and _chroma(x.get("color")) >= 40]
+    for x in one:
+        if id(x) in done:
+            continue
+        grp = [y for y in one if id(y) not in done and y.get("rot", 0) == x.get("rot", 0) and _hue_d(y["color"], x["color"]) < 25]
+        if len(grp) < 2:
+            continue
+        sz = sorted(y["size"] for y in grp)
+        med = sz[len(sz) // 2]
+        grp = [y for y in grp if 0.75 * med <= y["size"] <= 1.35 * med]
+        if len(grp) < 2:
+            continue
+        for y in grp:
+            y["size"] = med
+            y["_sg"] = id(x)  # 굵기는 _mark_bold 뒤에 무리 안 다수결로 맞춘다(_style_bold)
+            done.add(id(y))
+    return done
+
+
+def _style_bold(segs) -> None:
+    groups: dict = {}
+    for x in segs:
+        if "_sg" in x:
+            groups.setdefault(x.pop("_sg"), []).append(x)
+    # 제목류 무리(색 무리)는 크기가 달라 _mark_bold가 견주지 못한다 — 획 두께÷글자 크기를 쪽 전체의 아래 사분위와 견준다
+    rs = sorted(o["_tk"] / o["size"] for o in segs if o.get("_tk") and o.get("size"))
+    base = rs[len(rs) // 4] if len(rs) >= 5 else 0
+    for key, grp in groups.items():
+        tk = sorted(y["_tk"] / y["size"] for y in grp if y.get("_tk") and y.get("size"))
+        if not isinstance(key, tuple) and base and tk:
+            bold = tk[len(tk) // 2] >= SCAN_BOLD * base
+        else:
+            bold = sum(1 for y in grp if y.get("bold")) * 2 >= len(grp)
+        for y in grp:
+            y["bold"] = bold
+
+
 def _norm_sizes(segs, sparse):
     # 한 줄짜리 덩어리는 줄 상자 높이(괄호·밑으로 내린 글자 포함)로 크기를 재 들쭉날쭉하다 → 본문 크기와 비슷하면 본문 크기로 맞춘다
     # 1.4.0: 방향(돌린 표 등)마다 따로 맞추고, 여러 줄 덩어리도 본문과 아주 가까우면 맞춘다 — 표 칸마다 글자 크기가 달라 보이던 문제.
@@ -839,6 +941,7 @@ def _norm_sizes(segs, sparse):
                 if 0.7 * body <= x["size"] <= 1.4 * body:
                     x["size"] = body
         return segs
+    styled = _style_sizes(segs)
     for r in {x.get("rot", 0) for x in segs}:
         grp = [x for x in segs if x.get("rot", 0) == r]
         multi = sorted(x["size"] for x in grp if "\n" in x["text"] or x["lh"])
@@ -846,10 +949,13 @@ def _norm_sizes(segs, sparse):
             continue
         body = multi[len(multi) // 2]
         for x in grp:
+            if id(x) in styled:
+                continue
             one = not x["lh"] or x["lh"] > 1.9  # 줄 간격이 글자 크기의 1.9배 넘게 재이면 크기를 작게 잰 것(표 칸 — 글자 상자가 낮음)
             if (one and 0.65 * body <= x["size"] <= 1.35 * body) or (not one and 0.85 * body <= x["size"] <= 1.18 * body):
                 x["size"] = body
         _row_sizes(grp, r)
+        _col_sizes(grp, r)
     return segs
 
 
@@ -881,6 +987,41 @@ def _row_sizes(grp, rot):
             seen.add(id(y))
             if 0.6 * med <= y["size"] <= 1.6 * med:
                 y["size"] = med
+
+
+def _col_sizes(grp, rot):
+    """1.6.7: 왼쪽 끝을 맞춰 위아래로 이어 늘어선 같은 색 한 줄 글 셋 이상(표의 항목 이름 열, 글머리 목록)은 크기를 열의 중앙값으로,
+    굵기는 다수결로 맞춘다 — 같은 열의 항목 이름이 꼬리 글자·괄호 유무에 따라 굵게/가늘게, 크게/작게 섞여 보였다(2026-12-10 센서 카탈로그 사양표).
+    열은 위아래 사이가 글자 높이의 3배를 넘으면 끊는다(목록과 그 아래 표처럼 왼쪽 끝만 같은 다른 덩어리를 섞지 않게)."""
+    if rot % 180:
+        return
+    cells = sorted((x for x in grp if "\n" not in x["text"]), key=lambda c: c["bbox"][1])
+    seen = set()
+    for x in cells:
+        if id(x) in seen:
+            continue
+        h = x["bbox"][3] - x["bbox"][1]
+        cand = [y for y in cells if id(y) not in seen and _same_ink(y["color"], x["color"], gray=130)
+                and _hexd(y["ocr"]["bg"], x["ocr"]["bg"]) < 60
+                and abs(y["bbox"][0] - x["bbox"][0]) < 0.6 * min(h, y["bbox"][3] - y["bbox"][1])]
+        band = [x]
+        for y in cand:
+            if y is x or y["bbox"][1] < x["bbox"][1]:
+                continue
+            last = band[-1]
+            lh = min(last["bbox"][3] - last["bbox"][1], y["bbox"][3] - y["bbox"][1])
+            if y["bbox"][1] - last["bbox"][3] > 3 * lh:
+                break
+            band.append(y)
+        if len(band) < 3:
+            continue
+        sz = sorted(y["size"] for y in band)
+        med = sz[len(sz) // 2]
+        for y in band:
+            seen.add(id(y))
+            if 0.6 * med <= y["size"] <= 1.6 * med:
+                y["size"] = med
+                y.setdefault("_sg", ("col", id(x)))
 
 
 IMG_MAX = 3_000_000  # 웹 읽기 서버로 보내는 그림 바이트 상한 — base64(×1.33)+JSON이 Vercel 요청 상한 4.5MB 안에 들게
