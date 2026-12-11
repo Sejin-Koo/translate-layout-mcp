@@ -518,6 +518,45 @@ def _walls(a, bg, xa, xb, ya, yb) -> list:
     return out
 
 
+def _rescan_box(a, sub, x0, x1, c):
+    """글 줄들(sub)을 감싸는 상자를 화소로 다시 찾는다 — 줄 묶음 바깥에서 위·아래·왼쪽·오른쪽으로 나가며 처음 만나는 테두리.
+    [x0, x1]은 벽에서 자른 가로 범위, c는 잘못 찾은 큰 네모(찾지 못한 쪽의 대신 값). 돌려주는 값은 테두리 안쪽(3화소 들임)."""
+    H, W = a.shape[:2]
+    bg = sub[0]["bg"]
+    ux0 = min(x["box"][0] for x in sub); uy0 = min(x["box"][1] for x in sub)
+    ux1 = max(x["box"][2] for x in sub); uy1 = max(x["box"][3] for x in sub)
+    yc = int((uy0 + uy1) / 2)
+
+    def far(y, xx):
+        return float(np.abs(a[y, xx].astype(float) - bg).sum()) > 120
+
+    def run(start, stop, step, fixed, horiz):
+        k = int(start)
+        while (k >= stop) if step < 0 else (k <= stop):
+            if 0 <= k < (W if horiz else H) and (far(fixed, k) if horiz else far(k, fixed)):
+                return k
+            k += step
+        return None
+    lft = run(ux0 - 1, max(0, x0 - 4), -1, yc, True)
+    rgt = run(ux1 + 1, min(W - 1, x1 + 4), 1, yc, True)
+    tops, bots = [], []
+    for fx in (0.25, 0.5, 0.75):
+        xx = int(ux0 + fx * (ux1 - ux0))
+        t = run(uy0 - 1, max(0, c[1] - 0.5 * (uy1 - uy0)), -1, xx, False)
+        b = run(uy1 + 1, min(H - 1, c[3] + 0.5 * (uy1 - uy0)), 1, xx, False)
+        if t is not None:
+            tops.append(t)
+        if b is not None:
+            bots.append(b)
+    L = (lft if lft is not None else x0) + 3
+    R = (rgt if rgt is not None else x1) - 3
+    T = (max(tops) if tops else c[1]) + 3  # 가장 안쪽(글에 가까운) 테두리
+    B = (min(bots) if bots else c[3]) - 3
+    if R - L < 4 or B - T < 4:
+        return (x0, c[1], x1, c[3], c[4])
+    return (L, T, R, B, c[4])
+
+
 def _wall_split(a, lines, fx, fy):
     """1.7.3: 낱말 사이에 도형 테두리(세로 벽)가 서 있으면 그 자리에서 줄을 나눈다. 인식기는 나란히 붙은 두 상자의 글을
     한 줄로 읽기도 해('Automatic optimization' 상자 + 오른쪽 'AutoPrompt; RLPrompt; …' 상자), 두 상자를 덮는 한 덩어리가 되어
@@ -641,10 +680,10 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
             sub = [x for x in it if x0 <= (x["box"][0] + x["box"][2]) / 2 <= x1]
             if not sub:
                 continue
-            # 잘못 찾은 네모의 가장자리는 상자 테두리 위에 걸쳐 있다 — 글자 높이의 35%만큼 안으로 들여 테두리·둥근 모서리를
-            # 지울 자리에서 뺀다(들이지 않으면 도형 안쪽을 지울 때 상자 윗변·아랫변·왼쪽 모서리가 함께 지워졌다)
-            d = max(3.0, 0.35 * min(x["box"][3] - x["box"][1] for x in sub))
-            nc = (x0 + d, c[1] + d, x1 - d, c[3] - d, c[4])
+            # 1.7.10: 잘못 찾은 네모의 위아래·바깥 가장자리는 믿을 수 없다(옆 상자 테두리에 걸쳐 있음 — 1.7.9처럼 일정하게 들이면
+            # 위 상자 아랫변을 자기 윗변으로 잡아 자기 윗변이 지워졌다). 글 줄 가운데에서 위·아래·바깥으로 화소를 훑어 처음 만나는
+            # 테두리(바탕과 크게 다른 화소)를 상자 가장자리로 다시 잡는다
+            nc = _rescan_box(a, sub, x0, x1, c)
             for x in sub:
                 x["cont"] = nc
             groups.append({"cont": nc, "items": sub})
