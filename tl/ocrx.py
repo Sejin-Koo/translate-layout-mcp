@@ -488,6 +488,49 @@ def _same_box(p, q) -> bool:
     return ix > 0.8 * min(a1, a2)
 
 
+def _wall_split(a, lines, fx, fy):
+    """1.7.3: 낱말 사이에 도형 테두리(세로 벽)가 서 있으면 그 자리에서 줄을 나눈다. 인식기는 나란히 붙은 두 상자의 글을
+    한 줄로 읽기도 해('Automatic optimization' 상자 + 오른쪽 'AutoPrompt; RLPrompt; …' 상자), 두 상자를 덮는 한 덩어리가 되어
+    번역문이 두 상자와 테두리 위에 걸쳐 쓰였다(2026-12-10 영어 논문 그림 5). 벽 = 줄 높이(위아래 15% 더)의 85% 넘게 바탕과 크게 다른 세로 화소열."""
+    H, W = a.shape[:2]
+    out = []
+    for l in lines:
+        ws = sorted((w for w in (l.get("words") or []) if w.get("bbox")), key=lambda w: w["bbox"]["x0"])
+        if len(ws) < 2:
+            out.append(l)
+            continue
+        b = l["bbox"]
+        y0, y1 = b["y0"] * fy, b["y1"] * fy
+        h = max(1.0, y1 - y0)
+        if (b["x1"] - b["x0"]) * fx < 1.5 * h:  # 세로로 쓴 줄은 건너뛴다
+            out.append(l)
+            continue
+        ya, yb = max(0, int(y0 - 0.15 * h)), min(H, int(np.ceil(y1 + 0.15 * h)))
+        bg = figtext.ring_bg(a, (b["x0"] * fx, y0, b["x1"] * fx, y1))
+        chunks, cur = [], [ws[0]]
+        for p, q in zip(ws, ws[1:]):
+            xa, xb = int(np.floor(p["bbox"]["x1"] * fx)), int(np.ceil(q["bbox"]["x0"] * fx))
+            wall = False
+            if xb > xa and yb - ya >= 4:
+                col = np.abs(a[ya:yb, max(0, xa):min(W, xb)].astype(float) - bg).sum(axis=-1) > 120
+                wall = bool(col.size) and bool((col.mean(axis=0) >= 0.85).any())
+            if wall:
+                chunks.append(cur)
+                cur = []
+            cur.append(q)
+        chunks.append(cur)
+        if len(chunks) == 1:
+            out.append(l)
+            continue
+        for ci, c in enumerate(chunks):
+            bb = {"x0": min(w["bbox"]["x0"] for w in c), "y0": min(w["bbox"]["y0"] for w in c),
+                  "x1": max(w["bbox"]["x1"] for w in c), "y1": max(w["bbox"]["y1"] for w in c)}
+            out.append(dict(l, bbox=bb, words=c, para=f"{l.get('para')}.w{ci}",
+                            text="".join(w["text"] + (" " if w.get("sp", True) else "") for w in c).strip(),
+                            conf=round(statistics.mean(w.get("conf") or 0 for w in c))))
+    return out
+
+
 def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
     """그림 속 글자 → 덩어리. 같은 도형(테두리 상자·원) 안의 줄은 한 덩어리로 묶고 도형 안쪽 전체를 자리로 쓴다."""
     a = figtext.to_array(pix)
@@ -497,6 +540,7 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
     sx, sy = clip.width / pix.width, clip.height / pix.height  # 화소 → pt
     der = page.derotation_matrix
     H, W = a.shape[:2]
+    lines = _wall_split(a, lines, fx, fy)
 
     def to_page(b):
         r = pymupdf.Rect(clip.x0 + b[0] * sx, clip.y0 + b[1] * sy, clip.x0 + b[2] * sx, clip.y0 + b[3] * sy) * der

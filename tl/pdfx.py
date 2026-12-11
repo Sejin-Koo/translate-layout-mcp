@@ -354,7 +354,9 @@ def _lbox(l) -> pymupdf.Rect:
 
 
 # 줄 머리가 새 항목인 꼴: 대시 글머리('- '), 참고문헌 번호('[12] ')
-_NEW_ITEM = re.compile(r"^([-–*]\s|\[\d{1,3}\]\s)")
+# 1.7.3: '2. School of …'처럼 번호+점·괄호로 시작하는 줄(소속 목록·번호 목록)도 새 항목 — 앞 줄 '1. … China'와 한 문단으로
+# 이어져 번역문에서 줄이 바뀌지 않았다(2026-12-10 영어 논문 1쪽 소속). 번호 뒤 대문자·한자·한글이 올 때만(본문 '3. 5'·연도 제외)
+_NEW_ITEM = re.compile(r"^([-–*]\s|\[\d{1,3}\]\s|\d{1,2}[.)]\s+[A-Z가-힣\u4e00-\u9fff])")
 # 항목 이름+쌍점('Employee ID: '·'关键词：') — 앞뒤 줄이 둘 다 이 꼴이면 서식 항목 목록(문장 속 'PaLM: …'은 뒤 줄만 해당)
 _LABEL = re.compile(r"^([A-Z][A-Za-z0-9 /#&().'-]{0,28}:\s|[\u4e00-\u9fff\u3040-\u30ff]{1,6}[：:])")
 # 문단이 아닌 줄: 세로줄(|)로 칸을 나눈 글자 표, 대시·등호를 늘어놓은 구분선
@@ -521,9 +523,13 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
     for l in lines:
         fb |= _frame(l["bbox"], rot)
     out, prev, steps = [], None, []
+    first = ""  # 지금 문단 첫 줄의 글(번호 목록인지 보려고)
     for l in lines:
         lsp = [sp for sp in l["spans"] if sp["text"]]
         lb = _frame(l["bbox"], rot)
+        ltxt = "".join(sp["text"] for sp in lsp).lstrip()
+        if prev is None:
+            first = ltxt
         if prev is not None:
             if abs(lb.y0 - prev.y0) < 0.3 * size:  # 같은 줄에 이어진 조각
                 out.append(" ")
@@ -532,9 +538,13 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
                 gap = lb.y0 - prev.y1
                 indent = lb.x0 - fb.x0
                 new_para = gap > 0.9 * size or (indent > 0.8 * size and prev.x1 < fb.x1 - 2 * size)
+                # 1.7.3: 번호 목록('1. …'·'[3] …')의 다음 번호 줄은 한 블록 안에 있어도 새 줄로(영어 논문 1쪽 소속 '1. … China'·'2. School …')
+                if not new_para and _NEW_ITEM.match(ltxt) and _NEW_ITEM.match(first):
+                    new_para = True
                 last = plain(out[-1]) if out else ""
                 if new_para:
                     out.append("\n")
+                    first = ltxt
                 elif last.endswith("-") and lsp[0]["text"][:1].islower():
                     out[-1] = re.sub(r"-((?:</?\w+>)*)$", r"\1", out[-1])  # 줄 끝 하이픈(뒤에 닫는 태그가 있어도)
                 elif last.endswith("-") and lsp[0]["text"][:1].isalnum():
@@ -616,6 +626,8 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
                     and max(r.x1 for r in full) - min(r.x1 for r in full) < tol \
                     and (max(rest0) - min(rest0) < tol) and all(r.width >= 0.8 * w for r in full):
                 align = "justify"
+            if align == "justify" and text.count("\n") >= len(fl) - 1:  # 1.7.3: 줄마다 새 항목인 번호 목록은 양쪽 맞춤이 아니다
+                align = "left"
             if xs0[0] - min(rest0) > 0.5 * size and xs0[0] - min(rest0) < 4 * size and max(rest0) - min(rest0) < 1.5:
                 indent = round(xs0[0] - min(rest0), 1)
     # 1.7.0: 수식 덩어리(수식 글꼴·기호가 절반 넘고, 수식 아닌 조각에 낱말이 없음)는 번역 대상에서 빼고 원래 그대로 둔다 —
@@ -753,6 +765,19 @@ def _in_shapes(dw, segs):
         sg["shape"] = [round((r.x0 + r.x1) / 2 - half, 2), round((r.x0 + r.x1) / 2 + half, 2)]
 
 
+def _cap_center(img_rects, segs) -> None:
+    """1.7.3: 그림 바로 아래 한 줄 그림 제목(Fig. N·图N·그림 N)이 그림과 가운데가 같으면 가운데 맞춤으로 — 단 폭을 꽉 채운 제목은
+    줄이 하나라 정렬을 알 수 없어 왼쪽으로 넣었고, 번역문이 짧아지면 그림 아래 왼쪽에 치우쳤다(2026-12-10 영어 논문 그림 6)."""
+    for sg in segs:
+        if sg.get("rot", 0) or sg.get("lh") is not None or sg["align"] != "left" or not _CAP_FIG.match(plain(sg["text"])):
+            continue
+        b = pymupdf.Rect(sg["bbox"])
+        for r in img_rects:
+            if 0 <= b.y0 - r.y1 <= 3 * sg["size"] and abs((b.x0 + b.x1) - (r.x0 + r.x1)) / 2 < 0.06 * r.width:
+                sg["align"] = "center"
+                break
+
+
 def _col_align(segs):
     """1.6.5: 한 줄짜리 칸은 줄이 하나라 정렬을 알 수 없어 늘 왼쪽으로 넣었다 — 오른쪽 맞춤 항목 이름('Never married'·'Married')
     번역이 들쭉날쭉하고, 가운데 맞춤 머리칸('September 30,' / '2023')이 오른쪽으로 밀렸다(2026-12-09 임상 논문 표 1, Apple 손익계산서).
@@ -815,7 +840,10 @@ def _col_align(segs):
                     continue
                 qf = fb[id(q)]
                 gap = qf.y0 - f.y1
-                if -0.4 * q["size"] <= gap < 0.8 * q["size"] and qf.y0 > f.y0 and min(qf.x1, f.x1) - max(qf.x0, f.x0) > 0 \
+                # 1.7.3: 표 칸끼리는 행 사이(칸 안 여백)가 넓어 글자 1.8배까지 — 0.8배로는 행 간격 17pt·글자 9pt 표(영어 논문 표 3)의
+                # 가운데 맞춤 칸이 묶이지 않아 왼쪽 맞춤으로 들어갔다
+                lim2 = 1.8 if o.get("kind") == "table" and q.get("kind") == "table" else 0.8
+                if -0.4 * q["size"] <= gap < lim2 * q["size"] and qf.y0 > f.y0 and min(qf.x1, f.x1) - max(qf.x0, f.x0) > 0 \
                         and abs((qf.x0 + qf.x1) - (f.x0 + f.x1)) / 2 < max(1.5, 0.15 * q["size"]):  # 큰 글은 줄 끝 빈칸만큼 비껴 있음
                     par[root(id(q))] = root(id(o))
         comp: dict = {}
@@ -1172,6 +1200,7 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
                     segs.append(seg)
         _decorations(dw, [x for x in segs if x["page"] == pno + 1])
         _in_shapes(dw, [x for x in segs if x["page"] == pno + 1])
+        _cap_center(img_rects, [x for x in segs if x["page"] == pno + 1])
     # 제목 추정: 본문 크기 중앙값보다 1.25배 이상 큰 덩어리
     wc = Counter()
     for sg in segs:
@@ -1537,8 +1566,10 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
                     rm = pymupdf.Rect(s["ocr"]["room"]) & bb
                     ins = 1
                 if not rm.is_empty:
+                    # 1.7.3: 바탕색은 도형 안쪽에서(inner) — 둘레까지 넓혀 재면 도형 밖 흰 바탕이 잡혀, 색칠한 도형 안이 흰색으로 지워지고
+                    # 도형 색 가로줄만 남았다(2026-12-10 영어 논문 그림 5 분홍·파랑·노랑 상자)
                     figtext.erase(a, ((rm.x0 - bb.x0) * kx + ins, (rm.y0 - bb.y0) * ky + ins,
-                                      (rm.x1 - bb.x0) * kx - ins, (rm.y1 - bb.y0) * ky - ins), pad=0)
+                                      (rm.x1 - bb.x0) * kx - ins, (rm.y1 - bb.y0) * ky - ins), pad=0, inner=True)
             done.add(s["id"])
             arrays.setdefault("_dirty", set()).add(x)
     for x in arrays.get("_dirty", set()):  # 그림 흐름을 제자리에서 바꾼다(replace_image는 같은 그림을 두 벌 남겨 파일이 커짐)

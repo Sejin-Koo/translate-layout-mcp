@@ -34,12 +34,14 @@ def _clip(a, x0, y0, x1, y1):
     return max(0, int(x0)), max(0, int(y0)), min(W, int(np.ceil(x1))), min(H, int(np.ceil(y1)))
 
 
-def ring_bg(a: np.ndarray, box, gap: int = 2, width: int = 5) -> np.ndarray:
+def ring_bg(a: np.ndarray, box, gap: int = 2, width: int = 5, inner: bool = False) -> np.ndarray:
     """글 상자의 바탕색. 상자를 글자 높이의 절반만큼 넓힌 곳에서 가장 흔한 '실제 색'을 고른다 — 압축 그림은 글자 둘레가
     얼룩져 상자 안만 보면 바탕이 흐려지고(2026-12-04 실측: 지운 자리가 바탕보다 밝은 얼룩으로 남음), 바깥 띠만 보면 한쪽에 붙은
     도형 테두리 색이 잡힌다('Cell membrane' 아래 상자 테두리). 같은 색이 드물면(사진 스캔) 16단계로 묶은 최빈값의 중앙값. gap·width는 옛 호출 호환용."""
     x0, y0, x1, y1 = box
     e = 0.5 * max(1.0, min(y1 - y0, x1 - x0))  # 글자 높이 = 짧은 변(세로로 돌린 줄은 상자 높이가 줄 길이)
+    if inner:  # 1.7.3: 도형 안쪽 전체를 지울 때는 도형 안의 색만 — 넓히면 도형 밖 흰 바탕이 잡혀 채운 도형이 흰색으로 지워졌다
+        e = 0.0
     X0, Y0, X1, Y1 = _clip(a, x0 - e, y0 - e, x1 + e, y1 + e)
     px = a[Y0:Y1, X0:X1].reshape(-1, 3)
     if not len(px):
@@ -250,7 +252,76 @@ def _long_runs(mask: np.ndarray, axis: int, minlen: float, lo: int = -1, hi: int
     return out if axis == 0 else out.T
 
 
-def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others=None) -> bool:
+def _labels(mask: np.ndarray) -> np.ndarray:
+    """8방향으로 이어진 참 화소 덩어리마다 번호(1부터, 거짓은 0). scipy 없이 행마다 이어진 구간을 이웃 행과 합친다."""
+    h, w = mask.shape
+    pad = np.zeros((h, 1), bool)
+    d = np.diff(np.hstack([pad, mask, pad]).astype(np.int8), axis=1)
+    runs = []  # (행, 시작, 끝(포함 안 함))
+    row_runs = []
+    for y in range(h):
+        st = np.flatnonzero(d[y] == 1)
+        en = np.flatnonzero(d[y] == -1)
+        row_runs.append(list(range(len(runs), len(runs) + len(st))))
+        runs.extend((y, int(a), int(b)) for a, b in zip(st, en))
+    par = list(range(len(runs)))
+
+    def find(k):
+        while par[k] != k:
+            par[k] = par[par[k]]
+            k = par[k]
+        return k
+    for y in range(1, h):
+        prev = row_runs[y - 1]
+        if not prev:
+            continue
+        j = 0
+        for k in row_runs[y]:
+            _, a, b = runs[k]
+            while j < len(prev) and runs[prev[j]][2] < a:  # 이전 행 구간 끝이 a-1보다 앞이면 건너뜀(대각선 이웃 포함)
+                j += 1
+            t = j
+            while t < len(prev) and runs[prev[t]][1] <= b:
+                ra, rb = find(k), find(prev[t])
+                if ra != rb:
+                    par[ra] = rb
+                t += 1
+    lab = np.zeros((h, w), np.int32)
+    for k, (y, a, b) in enumerate(runs):
+        lab[y, a:b] = find(k) + 1
+    return lab
+
+
+def _curves(big: np.ndarray, inner) -> np.ndarray:
+    """1.7.3: 글 상자를 지나는 가늘고 긴 곡선·화살표(곧지 않아 '긴 선' 판정에 안 걸리는 것) — 지우지 않을 화소.
+    글자 한 자 크기의 덩어리들과 견줘 2.5배 넘게 길고, 차지한 네모 넓이의 18% 미만만 칠해진(가는 곡선) 덩어리.
+    기울어진 글(방사형 차트의 'ARC-AGI'·'Science', 세로로 돈 'Mathematical')은 인식 상자가 비스듬한 글을 감싸는 큰 네모라
+    바로 옆 화살표 곡선이 상자 안에 들어와 통째로 지워졌다(2026-12-10 영어 논문 그림 6). inner=(y0, y1, x0, x1) 글 상자."""
+    out = np.zeros(big.shape, bool)
+    if big.size > 900_000 or not big.any():
+        return out
+    lab = _labels(big)
+    y0, y1, x0, x1 = inner
+    ids = np.unique(lab[y0:y1, x0:x1])
+    ids = ids[ids > 0]
+    if not len(ids):
+        return out
+    info = []
+    for i in ids:
+        ys, xs = np.nonzero(lab == i)
+        info.append((i, int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max()), len(ys)))
+    sizes = sorted(max(b - a, d - c) + 1 for (_, a, b, c, d, n) in info if n >= 4)
+    if len(sizes) < 3:
+        return out
+    g = sizes[len(sizes) // 2]
+    for i, a, b, c, d, n in info:
+        hh, ww = b - a + 1, d - c + 1
+        if max(hh, ww) > 2.5 * g and n < 0.18 * hh * ww:
+            out |= lab == i
+    return out
+
+
+def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others=None, inner: bool = False) -> bool:
     """상자 안의 글자 화소만 둘레 바탕색으로 바꾼다(제자리 수정). 선·도형 테두리는 색이 다르거나 상자 밖까지 곧게 이어져 남는다.
     others: 같은 그림의 다른 글 줄 상자(배열 좌표) — 이웃 글자는 '밖에서 들어온 도형'으로 보지 않는다(1.6.7)."""
     x0, y0, x1, y1 = box
@@ -262,7 +333,7 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
     bx = _clip(a, x0 - p, y0 - p, x1 + p, y1 + p)
     if bx[2] <= bx[0] or bx[3] <= bx[1]:
         return False
-    bg = ring_bg(a, (x0, y0, x1, y1))
+    bg = ring_bg(a, (x0, y0, x1, y1), inner=inner)
     fg = fg_color(a, bx, bg)
     blk = a[bx[1]:bx[3], bx[0]:bx[2]]
     core = text_mask(blk, bg, fg)
@@ -314,6 +385,7 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
     inner = np.zeros(bd.shape, bool)
     inner[oy2 - d0[1]:oy2 - d0[1] + m.shape[0], ox2 - d0[0]:ox2 - d0[0] + m.shape[1]] = True
     reach = bd & ~inner
+    crossing = False  # 1.7.3: 상자 밖에서 들어와 글 상자 안까지 이어진 화소가 있는가(곡선 검사는 이때만 — 덩어리 번호 매기기가 느림)
     if reach.any():
         for _ in range(int(bd.shape[0] + bd.shape[1])):
             g = reach.copy()
@@ -338,6 +410,14 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
         tx1, ty1 = int(round(x1 - bx[0])), int(round(y1 - bx[1]))
         tight[max(0, ty0):max(0, ty1), max(0, tx0):max(0, tx1)] = True
         m &= ~(r2 & ~tight)
+        crossing = bool((rk & tight).any())
+    # 1.7.3: 글 상자를 지나는 가는 곡선·화살표는 남긴다(곧은 선은 위 '긴 선'이 지킨다)
+    cv = _curves(big, (oy, oy + m.shape[0], ox, ox + m.shape[1])) if crossing else None
+    if cv is not None and cv.any():
+        c2 = cv.copy()
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            c2 |= np.roll(np.roll(cv, dy, 0), dx, 1)
+        m &= ~c2[oy:oy + m.shape[0], ox:ox + m.shape[1]]
     # 채울 색: 둘레에서 바탕에 가까운 화소들의 평균 — 압축 그림은 바탕에 잔무늬가 있어 최빈값 한 색으로 칠하면 얼룩처럼 보인다
     # (글 상자 바깥 띠에서 — 상자 안은 글자 둘레 얼룩이 섞여 어둡다)
     exa = a[ex[1]:ex[3], ex[0]:ex[2]].astype(float)
