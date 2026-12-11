@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.5"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.6"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -105,6 +105,7 @@ TOOLS = [
             "max_chars": {"type": "integer", "description": "한 번에 받을 글자 수(기본 12000, 최대 40000)"},
             "max_segments": {"type": "integer", "description": "한 번에 받을 덩어리 수(기본 120, 최대 400)"},
             "pending_only": {"type": "boolean", "description": "아직 번역문이 없는 것만(기본 true)"},
+            "detail": {"type": "boolean", "description": "점검용: 덩어리 위치(bbox)·정렬과, 인식 덩어리는 인식 줄·낱말 위치까지(기본 false — 번역에는 필요 없음)"},
             "include_header_footer": {"type": "boolean", "description": "머리말·꼬리말(쪽마다 되풀이되는 글)도(기본 false — 학술지 이름·쪽 번호 등은 원문 유지가 보통)"}}},
     },
     {
@@ -540,6 +541,10 @@ def t_segments(a):
         row = {"id": s["id"], "kind": KIND_NOTE.get(s["kind"], s["kind"]), "text": s["text"]}
         if s.get("page"):
             row["page"] = s["page"]
+        if a.get("detail"):
+            row.update({"bbox": s.get("bbox"), "align": s.get("align")})
+            if s.get("ocr"):
+                row["ocr"] = {k: s["ocr"].get(k) for k in ("lines", "room", "box", "shape", "words") if s["ocr"].get(k) is not None}
         out.append(row)
         used += s["chars"]
         i += 1

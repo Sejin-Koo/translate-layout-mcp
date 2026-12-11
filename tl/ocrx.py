@@ -658,6 +658,10 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
                      "ocr": {"bg": figtext.hexc(main["bg"]), "conf": conf, "engine": layout.get("engine"),
                              "lines": [[round(v, 2) for v in to_page(x["box"])] for x in it],
                              "room": [round(v, 2) for v in to_page(room)], "box": bool(c), "valign": "middle" if c else "top",
+                             # 1.7.6: 인식 낱말과 위치(쪽 좌표) — 덩어리 나누기·묶기를 점검할 때 doc_segments(detail=true)로 본다
+                             "words": [[w.get("text", ""), [round(v, 1) for v in to_page((w["bbox"]["x0"] * fx, w["bbox"]["y0"] * fy,
+                                                                                          w["bbox"]["x1"] * fx, w["bbox"]["y1"] * fy))]]
+                                       for x in it for w in (x["l"].get("words") or []) if w.get("bbox")][:60],
                              **({"shape": [round(v, 2) for v in to_page(c[:4])]} if c and c[4] == "rect" else {})}})
     # 크기: 대표 크기와 가까운 것만 맞춘다(제목처럼 확실히 큰 글은 그대로). 0.5pt 단위로
     if segs:
