@@ -46,7 +46,8 @@ def _layout(data: bytes, segs, tr, target_lang, dpi):
     doc = pdfx.open_doc(data)
     pl = pdfx.plan(doc, segs, tr, target_lang, all_text=True)
     pdfx.measure(doc, pl)
-    pdfx.fit_ocr(doc, pl, pdfx.font_archive(pl))  # 그림 속 글: 같은 크기끼리 비율 맞추기·도형 안 위아래 가운데
+    arch0 = pdfx.font_archive(pl)
+    pdfx.fit_ocr(doc, pl, arch0)  # 그림 속 글: 같은 크기끼리 비율 맞추기·도형 안 위아래 가운데
     bgs = pdfx.page_backgrounds(data, dpi=dpi, segs=segs)
     pages = []
     for pno, page in enumerate(doc):

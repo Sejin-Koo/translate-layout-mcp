@@ -1454,6 +1454,42 @@ def measure(doc, pl: dict) -> None:
             r["spare"], r["scale"] = spare, scale
 
 
+def fit_text(doc, pl: dict, arch) -> None:
+    """1.7.11: 본문·제목 글자 크기를 문서 전체에서 맞춘다. 덩어리마다 자리에 맞춰 따로 줄어들어, 번역문이 원문보다 긴 문서
+    (중국어·일본어→한국어)에서 문단마다 글자 크기가 0.6~1.0배로 들쭉날쭉했다(2026-12-11 사용자 지적 — '작았다가 커져서 정리가 안 된
+    문서처럼 보임'). 같은 종류·같은 원래 크기 묶음마다 필요한 축소 비율의 중앙값을 기준으로 삼아, 그보다 덜 줄어든 덩어리도 그
+    크기로 맞춘다(기준보다 더 줄여야 들어가는 덩어리만 더 작게). 인식 글·돌린 글·표 칸은 따로(fit_ocr·칸마다)."""
+    scratch = pymupdf.open()
+    rs = []
+    for pno, rows in pl.items():
+        cb = doc[pno].cropbox
+        pg = scratch.new_page(width=cb.width, height=cb.height)
+        for r in rows:
+            sg = r["seg"]
+            if r.get("hidden") or not r.get("changed") or sg.get("ocr") or sg.get("rot", 0) or sg["kind"] not in ("body", "heading"):
+                continue
+            spare, sc = pg.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch, scale_low=0.5)
+            if spare < 0:
+                continue
+            r["_sc"] = sc
+            rs.append((pno, r))
+    groups: dict = {}
+    for pno, r in rs:
+        groups.setdefault((r["seg"]["kind"], round(r["seg"]["size"] * 2) / 2), []).append((pno, r))
+    for g in groups.values():
+        if len(g) < 3:
+            continue
+        sc = sorted(r["_sc"] for _, r in g)
+        target = sc[int(0.3 * (len(sc) - 1))]  # 아래쪽 30% — 더 많은 덩어리가 같은 크기로 모이게(중앙값이면 절반이 제각각 더 작음)
+        if target >= 0.97:
+            continue
+        for pno, r in g:
+            if r["_sc"] > target + 0.01:
+                r["css"] = _css(r["seg"], r["seg"]["size"] * target)
+    for _, r in rs:
+        r.pop("_sc", None)
+
+
 def fit_ocr(doc, pl: dict, arch) -> None:
     """그림 속 글: ① 같은 크기 글끼리 줄이는 비율을 맞추고(도형마다 글자 크기가 들쭉날쭉하지 않게)
     ② 도형 안 글은 위아래 가운데로 옮긴다. 결과는 row의 css·room·scale·spare에 반영."""
@@ -1639,6 +1675,7 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
     pl = plan(doc, segs, tr, target_lang)
     arch = font_archive(pl, "".join((labels or {}).values()))
     fit_ocr(doc, pl, arch)
+    fit_text(doc, pl, arch)
     cleaned = clean_images(doc, segs, {r["seg"]["id"] for rows in pl.values() for r in rows if r.get("changed") and r["seg"].get("ocr")})
     report = {"placed": 0, "shrunk": [], "overflow": [], "overlap": []}
     for pno, page in enumerate(doc):
