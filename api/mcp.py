@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.10"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.11"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -101,12 +101,12 @@ TOOLS = [
         "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {
             "doc_id": {"type": "string"},
             "pages": {"type": "string", "description": "쪽 범위(예: 1-3, 5) — PDF만"},
-            "offset": {"type": "integer", "description": "이어 받을 위치(앞 결과의 next_offset)"},
+            "offset": {"type": "integer 중국어·일본어 문서의 영어 덩어리(그림·표 제목의 영어판, 영문 초록)에는 other_lang 표시가 붙는다 — 같은 내용의 원어 덩어리가 따로 있으면 원문 그대로 넣어 번역본에 같은 제목이 두 번 나오지 않게 한다.", "description": "이어 받을 위치(앞 결과의 next_offset)"},
             "max_chars": {"type": "integer", "description": "한 번에 받을 글자 수(기본 12000, 최대 40000)"},
             "max_segments": {"type": "integer", "description": "한 번에 받을 덩어리 수(기본 120, 최대 400)"},
             "pending_only": {"type": "boolean", "description": "아직 번역문이 없는 것만(기본 true)"},
             "detail": {"type": "boolean", "description": "점검용: 덩어리 위치(bbox)·정렬과, 인식 덩어리는 인식 줄·낱말 위치까지(기본 false — 번역에는 필요 없음)"},
-            "include_header_footer": {"type": "boolean", "description": "머리말·꼬리말(쪽마다 되풀이되는 글)도(기본 false — 학술지 이름·쪽 번호 등은 원문 유지가 보통)"}}},
+            "include_header_footer": {"type": "boolean", "description": "머리말·꼬리말(쪽마다 되풀이되는 글 — 저자·논문 제목·학술지 이름)도(기본 false). 논문·보고서를 통째로 번역할 때는 true로 — 머리말만 원문으로 남으면 번역이 덜 된 문서로 보인다"}}},
     },
     {
         "name": "doc_put",
@@ -522,6 +522,10 @@ def _status(doc_id, m):
             "note": "같은 파일로 앞서 연 문서입니다 — 넣어 둔 번역문은 그대로 있고 남은 덩어리만 받으면 됩니다"}
 
 
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
+_LAT = re.compile(r"[A-Za-z]")
+
+
 def t_segments(a):
     doc_id = a["doc_id"]
     m = _meta(doc_id)
@@ -536,9 +540,18 @@ def t_segments(a):
     cap = min(int(a.get("max_chars") or 12000), 40000)
     nmax = max(1, min(int(a.get("max_segments") or 120), 400))  # 짧은 덩어리(그림 속 글)가 많으면 한 번에 400개씩 나가 doc_put 인자가 너무 커졌다(1.5.2)
     out, used, i = [], 0, off
+    # 1.7.11: 중국어·일본어 문서 안의 영어 덩어리(그림·표 제목의 영어판 'Fig. 1 …', 영문 초록·참고문헌)는 같은 내용의 원어
+    # 덩어리가 따로 있어, 둘 다 번역하면 번역본에 같은 제목이 두 번 나온다(2026-12-11 '그림 1'·'Fig. 1' 지적). 표시만 해 준다
+    cjk_main = m.get("cjk_main")
+    if cjk_main is None:
+        cj = sum(len(_CJK.findall(x["text"])) for x in segs if x["translate"])
+        la = sum(len(_LAT.findall(x["text"])) for x in segs if x["translate"])
+        cjk_main = m["cjk_main"] = bool(cj > la)
     while i < len(pool) and len(out) < nmax and (not out or used + pool[i]["chars"] <= cap):
         s = pool[i]
         row = {"id": s["id"], "kind": KIND_NOTE.get(s["kind"], s["kind"]), "text": s["text"]}
+        if cjk_main and not s.get("ocr") and not _CJK.search(s["text"]) and len(_LAT.findall(s["text"])) >= 12:
+            row["other_lang"] = "영어 — 같은 내용의 원어 덩어리가 따로 있는지 보고, 있으면 원문 그대로 넣는다"
         if s.get("page"):
             row["page"] = s["page"]
         if a.get("detail"):
