@@ -1182,12 +1182,32 @@ def _col_sizes(grp, rot):
 IMG_MAX = 3_000_000  # 웹 읽기 서버로 보내는 그림 바이트 상한 — base64(×1.33)+JSON이 Vercel 요청 상한 4.5MB 안에 들게
 
 
+FIG_DPI_MAX = 400  # 1.7.15: 그림 속 글자 인식 해상도 상한
+
+
+def _fig_dpi(page, clip) -> int:
+    """1.7.15: 그림 속 글자는 그림 원래 해상도로(DPI~FIG_DPI_MAX) 그려 인식한다. 200dpi로 줄여 그리면 작은 글자(4pt 안팎 도식 노드 이름)가
+    10화소 남짓으로 뭉개져, 516dpi 그림의 일본어 노드 33개 중 4개는 못 읽고 다수는 일부만 읽었다(2026-12-11 일본어 논문 그림 1 —
+    읽은 글자만 지워져 번역문 옆에 원문 조각이 남음)."""
+    best = 0.0
+    try:
+        for i in page.get_image_info():
+            r = pymupdf.Rect(i["bbox"])
+            if r.is_empty or not r.intersects(clip) or (r & clip).get_area() < 0.5 * min(r.get_area(), clip.get_area()):
+                continue
+            if r.width > 0 and i.get("width"):
+                best = max(best, i["width"] / r.width * 72)
+    except Exception:  # noqa: BLE001
+        return DPI
+    return int(min(FIG_DPI_MAX, max(DPI, best)))
+
+
 def _render(page, clip, dpi=DPI):
     """쪽(또는 영역) 그림. PNG가 크면 JPEG 품질을 낮추고, 그래도 크면 해상도를 낮춘다.
     1.3.2(2026-12-04): 잡티가 많은 스캔 쪽은 JPEG 85에서도 3.5MB를 넘어 요청이 413으로 실패했다(시험 표 쪽) — 상한을 base64 기준으로 맞춤.
     돌려준 pix 크기로 좌표를 환산하므로 해상도를 낮춰도 위치는 맞다."""
     img = b""
-    for d in (dpi, 160, 130, 100):
+    for d in sorted({dpi, min(dpi, 300), min(dpi, 200), 160, 130, 100}, reverse=True):
         pix = page.get_pixmap(dpi=d, clip=clip)
         img = pix.tobytes("png")
         if len(img) <= IMG_MAX:
@@ -1239,7 +1259,8 @@ def run(doc, jobs, caller="", langs=None, workers=8, start=None):
         pno, clip, kind, sparse, engine = job
         page = doc[pno]
         clip = clip or page.rect
-        pix, png = _render((sdoc[pno] if sdoc is not None and kind == "figure_text" else page), clip)
+        dpi = _fig_dpi(page, clip) if kind == "figure_text" else DPI
+        pix, png = _render((sdoc[pno] if sdoc is not None and kind == "figure_text" else page), clip, dpi)
         try:
             lay = call_ocr(png, engine=engine, sparse=sparse, langs=langs, caller=caller)
         except Exception as e:  # noqa: BLE001

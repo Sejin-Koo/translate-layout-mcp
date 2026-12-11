@@ -356,7 +356,11 @@ def _lbox(l) -> pymupdf.Rect:
 # 줄 머리가 새 항목인 꼴: 대시 글머리('- '), 참고문헌 번호('[12] ')
 # 1.7.3: '2. School of …'처럼 번호+점·괄호로 시작하는 줄(소속 목록·번호 목록)도 새 항목 — 앞 줄 '1. … China'와 한 문단으로
 # 이어져 번역문에서 줄이 바뀌지 않았다(2026-12-10 영어 논문 1쪽 소속). 번호 뒤 대문자·한자·한글이 올 때만(본문 '3. 5'·연도 제외)
-_NEW_ITEM = re.compile(r"^([-–*]\s|\[\d{1,3}\]\s|\d{1,2}[.)]\s+[A-Z가-힣\u4e00-\u9fff])")
+_REF_KEY = re.compile(r"^\[[^\[\]\d]{1,24}\s?\d{2}[a-z]?\]")  # 저자·연도 참고문헌 키('[遠藤07]'·'[Masterman 02]')
+# 1.7.15: 여러 단 번호('1.1.1 事象…'·'2.2.3 …' — 표 칸 안 항목 목록)도 새 항목 — 한 칸의 항목 셋이 한 문단으로 이어져 번역문에서 줄이
+# 바뀌지 않았다(2026-12-11 일본어 논문 표 2). 저자·연도 참고문헌 키는 본문 줄 머리 인용('[Hirashima 15]を利用')과 같은 꼴이라 _REF_KEY로 따로 본다
+_NEW_ITEM = re.compile(r"^([-–*]\s|\[\d{1,3}\]\s|\d{1,2}[.)]\s+[A-Z가-힣\u3040-\u30ff\u4e00-\u9fff]"
+                       r"|\d{1,2}(?:\.\d{1,2}){1,3}\.?\s+[A-Z가-힣\u3040-\u30ff\u4e00-\u9fff])")
 # 항목 이름+쌍점('Employee ID: '·'关键词：') — 앞뒤 줄이 둘 다 이 꼴이면 서식 항목 목록(문장 속 'PaLM: …'은 뒤 줄만 해당)
 _LABEL = re.compile(r"^([A-Z][A-Za-z0-9 /#&().'-]{0,28}:\s|[\u4e00-\u9fff\u3040-\u30ff]{1,6}[：:])")
 # 문단이 아닌 줄: 세로줄(|)로 칸을 나눈 글자 표, 대시·등호를 늘어놓은 구분선
@@ -505,6 +509,42 @@ def _line_rot(l) -> int:
     return ROT.get((round(l["dir"][0]), round(l["dir"][1])), 0)
 
 
+# 1.7.15: TeX가 둥근 상자·사선을 글꼴 글자로 그린 조각(LCIRCLE·LINE 글꼴, 제어 문자 \x04·\x06·\x0c 등)은 글이 아니라 그림이다.
+# 덩어리에 넣으면 번역문에 '�'로 찍히고, 지울 때 상자 모서리까지 지워졌다(2026-12-11 일본어 논문 1쪽 '速報論文' 둥근 상자·'Short Paper' 사선)
+_ORN_FONT = re.compile(r"^(LCIRCLE|LCIRCLEW|LINE|LINEW)\d*$", re.I)
+_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _drop_ornaments(blocks) -> list:
+    out = []
+    for b in blocks:
+        lines = []
+        for l in b.get("lines", []):
+            sps = [sp for sp in l["spans"] if not _ORN_FONT.match(str(sp.get("font", "")).split("+")[-1])
+                   and not (sp["text"].strip() and not _CTRL.sub("", sp["text"]).strip())]
+            for sp in sps:
+                if _CTRL.search(sp["text"]):
+                    sp["text"] = _CTRL.sub("", sp["text"])
+            if not any(sp["text"].strip() for sp in sps):
+                continue
+            if len(sps) < len(l["spans"]):  # 뺀 조각이 있을 때만 줄 상자를 다시 잰다(그 밖에는 원래 상자 그대로)
+                l = dict(l, spans=sps)
+                bb = pymupdf.Rect()
+                for sp in sps:
+                    if sp["text"].strip():
+                        bb |= pymupdf.Rect(sp["bbox"])
+                l["bbox"] = tuple(bb)
+            lines.append(l)
+        if len(lines) == len(b.get("lines", [])) and all(a is c for a, c in zip(lines, b.get("lines", []))):
+            out.append(b)
+        elif lines:
+            bb = pymupdf.Rect()
+            for l in lines:
+                bb |= pymupdf.Rect(l["bbox"])
+            out.append(dict(b, lines=lines, bbox=tuple(bb)))
+    return out
+
+
 def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
     lines = [l for l in lines if any(s["text"].strip() for s in l["spans"])]
     if not lines:
@@ -524,12 +564,23 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
         fb |= _frame(l["bbox"], rot)
     out, prev, steps = [], None, []
     first = ""  # 지금 문단 첫 줄의 글(번호 목록인지 보려고)
+    # 1.7.15: 내어쓰기 참고문헌 — 키('[遠藤07]'·'[Masterman 02]')로 시작하는 줄의 왼쪽 끝에서 시작하는 줄이 모두 키 줄이고, 다른 줄은 그보다
+    # 들여 쓴 꼴이면 키 줄마다 새 항목(본문 줄 머리 인용 '[Hirashima 15]を利用'은 같은 왼쪽 끝에 키 아닌 줄이 있어 해당 없음)
+    ref_x = None
+    _lx = [(_frame(l["bbox"], rot).x0, "".join(sp["text"] for sp in l["spans"]).lstrip()) for l in lines]
+    _kx = [x for x, t in _lx if _REF_KEY.match(t)]
+    if _kx and rot == 0:
+        kx = min(_kx)
+        at = [t for x, t in _lx if abs(x - kx) <= 1.0]
+        if all(_REF_KEY.match(t) for t in at) and any(x > kx + 0.3 * size for x, _ in _lx):
+            ref_x = kx
     for l in lines:
         lsp = [sp for sp in l["spans"] if sp["text"]]
         lb = _frame(l["bbox"], rot)
         ltxt = "".join(sp["text"] for sp in lsp).lstrip()
         if prev is None:
             first = ltxt
+            prev_txt = ""
         if prev is not None:
             if abs(lb.y0 - prev.y0) < 0.3 * size:  # 같은 줄에 이어진 조각
                 out.append(" ")
@@ -540,6 +591,10 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
                 new_para = gap > 0.9 * size or (indent > 0.8 * size and prev.x1 < fb.x1 - 2 * size)
                 # 1.7.3: 번호 목록('1. …'·'[3] …')의 다음 번호 줄은 한 블록 안에 있어도 새 줄로(영어 논문 1쪽 소속 '1. … China'·'2. School …')
                 if not new_para and _NEW_ITEM.match(ltxt) and _NEW_ITEM.match(first):
+                    new_para = True
+                # 1.7.15: 내어쓰기 참고문헌('[遠藤07] …' 다음 줄은 들여 씀) — 키 줄이 앞 줄보다 왼쪽에서 시작하거나 앞 줄도 키 줄이면 새 항목.
+                # 덩어리가 항목 중간('Changing the paradigm, …')에서 시작하면 첫 줄 조건으로는 잡히지 않았다
+                if not new_para and ref_x is not None and abs(lb.x0 - ref_x) <= 1.0 and _REF_KEY.match(ltxt):
                     new_para = True
                 last = plain(out[-1]) if out else ""
                 if new_para:
@@ -581,6 +636,8 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
             for w in wraps:
                 txt = f"<{w}>{txt}</{w}>"
             out.append(txt)
+        if prev is None or abs(lb.y0 - prev.y0) >= 0.3 * size:
+            prev_txt = ltxt
         prev = lb if prev is None or abs(lb.y0 - prev.y0) >= 0.3 * size else prev | lb
     text = re.sub(r"</(\w+)>(\s*)<\1>", r"\2", "".join(out))  # 같은 서식이 이어진 조각을 합친다
     text = re.sub(r"[ \t]+\n", "\n", re.sub(r" {2,}", " ", text)).strip()
@@ -719,6 +776,11 @@ def _decorations(dw, segs):
             for b in lbs:
                 if b.y0 <= cy <= b.y1 + 1.5 and r.x0 >= b.x0 - 1 and r.x1 <= b.x1 + 3:
                     rel = (cy - b.y0) / max(b.height, 1)
+                    if rel < 0.2:  # 1.7.15: 줄 윗변에 닿은 선은 상자 윗변(취소선 아님 — '速報論文' 둥근 상자 위아래 변을 취소선으로 다시 그림)
+                        break
+                    if rel >= 0.72 and any(abs(t.x0 - r.x0) < 1.5 and abs(t.x1 - r.x1) < 1.5 and 0 < r.y0 - t.y0 <= 1.6 * max(b.height, 1)
+                                           for t in thin if t is not r):
+                        break  # 같은 폭의 윗변이 짝으로 있으면 상자 아랫변(밑줄 아님)
                     hit["line-through" if rel < 0.72 else "underline"] += r.width
                     rects.append(r)
                     break
@@ -1133,7 +1195,7 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
         pages.append({"no": pno + 1, "w": round(pr.width, 2), "h": round(pr.height, 2), "rotation": page.rotation})
         infos = [i for i in page.get_image_info(hashes=True) if pymupdf.Rect(i["bbox"]).get_area() > 0.02 * area]
         img_rects = [pymupdf.Rect(i["bbox"]) for i in infos]
-        blocks = [b for b in d["blocks"] if b.get("type") == 0]
+        blocks = _drop_ornaments([b for b in d["blocks"] if b.get("type") == 0])
         _fix_metrics(blocks)
         blocks = _join_paras(_rebuild_lines(_absorb_math(_rebuild_lines(blocks))))
         all_lines = [l for b in blocks for l in b["lines"] if any(sp["text"].strip() for sp in l["spans"])]
@@ -1294,7 +1356,25 @@ def _unframe(f, rot) -> pymupdf.Rect:
     return pymupdf.Rect(X0, Y0, X1, Y1)
 
 
-def _room(seg, segs_on_page, page_rect, imgs=()) -> pymupdf.Rect:
+def _vlines(page) -> list:
+    """1.7.15: 쪽의 세로 괘선(x, 위, 아래) — 표 칸 번역문 자리를 칸 세로선 앞까지로 막는 데 쓴다."""
+    out = []
+    try:
+        drs = page.get_drawings()
+    except Exception:  # noqa: BLE001
+        return out
+    for dr in drs:
+        for it in dr.get("items", []):
+            if it[0] == "l" and abs(it[1].x - it[2].x) < 0.5 and abs(it[1].y - it[2].y) >= 4:
+                out.append(((it[1].x + it[2].x) / 2, min(it[1].y, it[2].y), max(it[1].y, it[2].y)))
+            elif it[0] == "re":
+                r = pymupdf.Rect(it[1])
+                if r.width <= 1.6 and r.height >= 4:
+                    out.append(((r.x0 + r.x1) / 2, r.y0, r.y1))
+    return out
+
+
+def _room(seg, segs_on_page, page_rect, imgs=(), vlines=()) -> pymupdf.Rect:
     """번역문이 들어갈 자리(글 방향 기준). 아래로는 바로 아래 덩어리 앞까지, 한 줄짜리 왼쪽 정렬 글과
     표 칸은 오른쪽으로 옆 덩어리(없으면 글 영역·표 끝) 앞까지 늘린다."""
     if seg.get("ocr", {}).get("room"):  # 그림 속 글: 도형 안쪽(또는 비어 있는 만큼 넓힌 글 상자)
@@ -1340,6 +1420,13 @@ def _room(seg, segs_on_page, page_rect, imgs=()) -> pymupdf.Rect:
         for _, f in fr:
             if f.x0 >= r.x1 - 1 and min(f.y1, r.y1) - max(f.y0, r.y0) > 1:
                 right = min(right, f.x0 - 4)
+        # 1.7.15: 표 칸은 오른쪽 칸 세로선 앞까지만 — 옆 칸 글('9명') 앞까지 늘려 번역문이 칸 세로선을 넘었는데 점검(칸 넘침)은 늘린
+        # 자리 기준이라 잡지 못했다(2026-12-11 일본어 논문 표 1 '해석' 칸)
+        if seg.get("region") and rot == 0 and seg.get("lh") is not None:  # 여러 줄 칸만(한 줄 숫자 칸은 줄이 바뀌어 더 나빠짐)
+            cy = (r.y0 + r.y1) / 2
+            for vx, vy0, vy1 in vlines:
+                if r.x1 - 1 <= vx < right and vy0 - 1 <= cy <= vy1 + 1:
+                    right = min(right, vx - 1.5)
         x1 = max(x1, right)
     x0 = r.x0
     # 1.6.5: 오른쪽·가운데 맞춤 한 줄 표 칸은 칸 오른쪽 끝(가운데)을 지키고 왼쪽(양쪽)으로 넓힌다 — 칸 영역 오른쪽 끝까지 넓히면
@@ -1414,6 +1501,7 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
             imgs = [tuple(i["bbox"]) for i in page.get_image_info() if abs(pymupdf.Rect(i["bbox"]) & page.rect) > 0.01 * pa]
         except Exception:
             imgs = []
+        vl = _vlines(page) if any(s.get("region") for s in items) else []
         for s in items:
             t = tr.get(s["id"])
             changed = t is not None and _norm(t) != _norm(s["text"])
@@ -1421,11 +1509,11 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
                 if s.get("kind") == "figure_text" and s.get("ocr", {}).get("room"):
                     # 1.4.0: 번역이 원문과 같은 그림 글('PI3K → Akt')도 후보로 — 이웃 글상자가 함께 줄어들면 같은 크기로 다시 써서
                     # 그것만 원래 크기로 남아 커 보이지 않게(fit_ocr이 쓸지 정한다)
-                    rows.append({"seg": s, "room": _room(s, items, page.cropbox, imgs), "css": _css(s), "changed": False, "same": True,
+                    rows.append({"seg": s, "room": _room(s, items, page.cropbox, imgs, vl), "css": _css(s), "changed": False, "same": True,
                                  "html": to_html(s["text"], s.get("colors", {}), False, s["color"])})
                 continue
             body = to_html(t if changed else s["text"], s.get("colors", {}), keep_words and changed, s["color"])
-            room = _room(s, items, page.cropbox, imgs)
+            room = _room(s, items, page.cropbox, imgs, vl)
             if changed and s.get("base") is not None and not s.get("ocr") and not s.get("rot", 0):
                 # 1.6.6: 한글 글꼴은 글 상자 안에서 기준선이 원문(라틴 글꼴)보다 낮게 놓여, 표 행에서 번역문이 행 아래쪽에 붙어
                 # 보였다(Apple 현금흐름표 — 원문은 위아래 여백이 같음). 첫 줄 기준선을 원문 기준선에 맞추도록 자리 윗변을 올린다.
