@@ -641,7 +641,10 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
             sub = [x for x in it if x0 <= (x["box"][0] + x["box"][2]) / 2 <= x1]
             if not sub:
                 continue
-            nc = (x0, c[1], x1, c[3], c[4])
+            # 잘못 찾은 네모의 가장자리는 상자 테두리 위에 걸쳐 있다 — 글자 높이의 35%만큼 안으로 들여 테두리·둥근 모서리를
+            # 지울 자리에서 뺀다(들이지 않으면 도형 안쪽을 지울 때 상자 윗변·아랫변·왼쪽 모서리가 함께 지워졌다)
+            d = max(3.0, 0.35 * min(x["box"][3] - x["box"][1] for x in sub))
+            nc = (x0 + d, c[1] + d, x1 - d, c[3] - d, c[4])
             for x in sub:
                 x["cont"] = nc
             groups.append({"cont": nc, "items": sub})
