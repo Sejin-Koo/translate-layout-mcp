@@ -488,6 +488,30 @@ def _same_box(p, q) -> bool:
     return ix > 0.8 * min(a1, a2)
 
 
+def _is_wall(a, bg, xa, xb, ya, yb) -> bool:
+    """[xa, xb) 틈에 도형 테두리(세로 벽)가 서 있는가 — 글자 띠 [ya, yb)의 60% 넘게 찬 세로 화소열이고(둥근 모서리 상자는 곧은 부분이 띠보다 짧다), 틈 안에서 그 양옆에
+    빈 화소열(20% 이하)이 있으며, 그 화소 덩어리가 띠 높이의 1.4배 넘게 위아래로 이어질 때(상자 윗변·아랫변까지 닿는 테두리).
+    인식 상자가 글자를 조금 덜 감싸 틈에 들어온 글자 획(M의 세로획)은 옆이 비어 있지 않거나 띠 안에서 끝난다."""
+    H, W = a.shape[:2]
+    xa, xb, ya, yb = max(0, int(xa)), min(W, int(xb)), max(0, int(ya)), min(H, int(yb))
+    if xb - xa < 3 or yb - ya < 3:
+        return False
+    fr = (np.abs(a[ya:yb, xa:xb].astype(float) - bg).sum(axis=-1) > 120).mean(axis=0)
+    cand = [c for c in np.flatnonzero(fr >= 0.6) if (fr[:c] <= 0.2).any() and (fr[c + 1:] <= 0.2).any()]
+    if not cand:
+        return False
+    bh = yb - ya
+    ra, rb = max(0, int(ya - 1.5 * bh)), min(H, int(yb + 1.5 * bh))
+    ca, cb = max(0, xa - 2), min(W, xb + 2)
+    lab = figtext._labels(np.abs(a[ra:rb, ca:cb].astype(float) - bg).sum(axis=-1) > 120)
+    for c in cand:
+        for i in set(np.unique(lab[ya - ra:yb - ra, c + xa - ca])) - {0}:
+            rr = np.flatnonzero((lab == i).any(axis=1))
+            if rr.max() - rr.min() + 1 > 1.4 * bh:
+                return True
+    return False
+
+
 def _wall_split(a, lines, fx, fy):
     """1.7.3: 낱말 사이에 도형 테두리(세로 벽)가 서 있으면 그 자리에서 줄을 나눈다. 인식기는 나란히 붙은 두 상자의 글을
     한 줄로 읽기도 해('Automatic optimization' 상자 + 오른쪽 'AutoPrompt; RLPrompt; …' 상자), 두 상자를 덮는 한 덩어리가 되어
@@ -512,27 +536,7 @@ def _wall_split(a, lines, fx, fy):
             # 두 낱말이 함께 차지한 높이(글자 띠)만 본다 — 줄 상자는 위아래로 넓고, 둥근 상자 테두리는 모서리가 굽어 띠 안쪽만 곧다
             ya = max(0, int(round(max(p["bbox"]["y0"], q["bbox"]["y0"]) * fy)))
             yb = min(H, int(round(min(p["bbox"]["y1"], q["bbox"]["y1"]) * fy)))
-            wall = False
-            if xb - xa >= 3 and yb - ya >= 3:
-                fr = (np.abs(a[ya:yb, max(0, xa):min(W, xb)].astype(float) - bg).sum(axis=-1) > 120).mean(axis=0)
-                # 벽: 띠의 80% 넘게 찬 세로 화소열이고, 틈 안에서 그 양옆에 빈 화소열(20% 이하)이 있어야 한다 — 인식 상자가 글자를
-                # 조금 덜 감싸 틈에 들어온 글자 획(M의 세로획)은 옆이 비어 있지 않다(1.7.4에서 'LLM | utilization'이 잘림)
-                cand = [c for c in np.flatnonzero(fr >= 0.8) if (fr[:c] <= 0.2).any() and (fr[c + 1:] <= 0.2).any()]
-                if cand:
-                    # 도형 테두리는 글자 띠보다 훨씬 위아래로 이어진다(상자 윗변·아랫변까지) — 글자 획은 띠 안에서 끝난다
-                    bh = yb - ya
-                    ra, rb = max(0, int(ya - 1.5 * bh)), min(H, int(yb + 1.5 * bh))
-                    ca, cb = max(0, xa - 2), min(W, xb + 2)
-                    lab = figtext._labels(np.abs(a[ra:rb, ca:cb].astype(float) - bg).sum(axis=-1) > 120)
-                    for c in cand:
-                        ids = set(np.unique(lab[ya - ra:yb - ra, c + max(0, xa) - ca])) - {0}
-                        for i in ids:
-                            rr = np.flatnonzero((lab == i).any(axis=1))
-                            if rr.max() - rr.min() + 1 > 1.4 * bh:
-                                wall = True
-                                break
-                        if wall:
-                            break
+            wall = _is_wall(a, bg, xa, xb, ya, yb)
             if wall:
                 chunks.append(cur)
                 cur = []
@@ -599,6 +603,28 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
                     x["cont"] = c
                     g["items"].append(x)
                     break
+    # 1.7.7: 한 도형으로 묶인 줄 가운데 같은 높이에서 세로 벽(도형 테두리)을 사이에 둔 줄이 있으면 도형을 잘못 찾은 것이다 —
+    # 둥근 모서리·옅은 테두리를 광선이 지나쳐 나란히 붙은 두 상자를 감싸는 큰 네모를 도형으로 잡았고, 두 상자의 글이 한 덩어리가
+    # 되고 도형 안쪽을 지울 때 가운데 테두리까지 지워졌다(2026-12-11 영어 논문 그림 5 'Automatic optimization'·'AutoPrompt; …').
+    # 그 묶음은 풀어 줄마다 따로(도형 없이) 다룬다
+    for g in list(groups):
+        it = g["items"]
+        bad = False
+        for p in it:
+            for q in it:
+                pb, qb = p["box"], q["box"]
+                if p is q or qb[0] < pb[2]:
+                    continue
+                if min(pb[3], qb[3]) - max(pb[1], qb[1]) > 0.5 * min(pb[3] - pb[1], qb[3] - qb[1]) and \
+                        _is_wall(a, p["bg"], pb[2], qb[0], max(pb[1], qb[1]), min(pb[3], qb[3])):
+                    bad = True
+                    break
+            if bad:
+                break
+        if bad:
+            groups.remove(g)
+            for x in it:
+                x["cont"] = None
     loose = [x for x in L if not x["cont"]]
     by_id = {id(x["l"]): x for x in loose}
     for g in _group([x["l"] for x in loose], True):
