@@ -489,27 +489,33 @@ def _same_box(p, q) -> bool:
 
 
 def _is_wall(a, bg, xa, xb, ya, yb) -> bool:
+    return bool(_walls(a, bg, xa, xb, ya, yb))
+
+
+def _walls(a, bg, xa, xb, ya, yb) -> list:
     """[xa, xb) 틈에 도형 테두리(세로 벽)가 서 있는가 — 글자 띠 [ya, yb)의 60% 넘게 찬 세로 화소열이고(둥근 모서리 상자는 곧은 부분이 띠보다 짧다), 틈 안에서 그 양옆에
     빈 화소열(20% 이하)이 있으며, 그 화소 덩어리가 띠 높이의 1.4배 넘게 위아래로 이어질 때(상자 윗변·아랫변까지 닿는 테두리).
     인식 상자가 글자를 조금 덜 감싸 틈에 들어온 글자 획(M의 세로획)은 옆이 비어 있지 않거나 띠 안에서 끝난다."""
     H, W = a.shape[:2]
     xa, xb, ya, yb = max(0, int(xa)), min(W, int(xb)), max(0, int(ya)), min(H, int(yb))
     if xb - xa < 3 or yb - ya < 3:
-        return False
+        return []
     fr = (np.abs(a[ya:yb, xa:xb].astype(float) - bg).sum(axis=-1) > 120).mean(axis=0)
     cand = [c for c in np.flatnonzero(fr >= 0.6) if (fr[:c] <= 0.2).any() and (fr[c + 1:] <= 0.2).any()]
     if not cand:
-        return False
+        return []
     bh = yb - ya
     ra, rb = max(0, int(ya - 1.5 * bh)), min(H, int(yb + 1.5 * bh))
     ca, cb = max(0, xa - 2), min(W, xb + 2)
     lab = figtext._labels(np.abs(a[ra:rb, ca:cb].astype(float) - bg).sum(axis=-1) > 120)
+    out = []  # 벽인 화소열의 x(배열 좌표)
     for c in cand:
         for i in set(np.unique(lab[ya - ra:yb - ra, c + xa - ca])) - {0}:
             rr = np.flatnonzero((lab == i).any(axis=1))
             if rr.max() - rr.min() + 1 > 1.4 * bh:
-                return True
-    return False
+                out.append(xa + int(c))
+                break
+    return out
 
 
 def _wall_split(a, lines, fx, fy):
@@ -606,25 +612,39 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
     # 1.7.7: 한 도형으로 묶인 줄 가운데 같은 높이에서 세로 벽(도형 테두리)을 사이에 둔 줄이 있으면 도형을 잘못 찾은 것이다 —
     # 둥근 모서리·옅은 테두리를 광선이 지나쳐 나란히 붙은 두 상자를 감싸는 큰 네모를 도형으로 잡았고, 두 상자의 글이 한 덩어리가
     # 되고 도형 안쪽을 지울 때 가운데 테두리까지 지워졌다(2026-12-11 영어 논문 그림 5 'Automatic optimization'·'AutoPrompt; …').
-    # 그 묶음은 풀어 줄마다 따로(도형 없이) 다룬다
+    # 1.7.8: 그 네모를 벽 자리에서 잘라 상자마다 따로 묶는다(1.7.7은 묶음을 풀어 도형 없는 글로 두어, 번역문 자리가 옆 테두리까지 넓어지고 덮개가 상자 윗변·아랫변을 가렸다)
     for g in list(groups):
-        it = g["items"]
-        bad = False
+        it = sorted(g["items"], key=lambda x: x["box"][0])
+        cuts = []  # (왼쪽 상자 오른쪽 끝, 오른쪽 상자 왼쪽 끝)
         for p in it:
             for q in it:
                 pb, qb = p["box"], q["box"]
                 if p is q or qb[0] < pb[2]:
                     continue
-                if min(pb[3], qb[3]) - max(pb[1], qb[1]) > 0.5 * min(pb[3] - pb[1], qb[3] - qb[1]) and \
-                        _is_wall(a, p["bg"], pb[2], qb[0], max(pb[1], qb[1]), min(pb[3], qb[3])):
-                    bad = True
-                    break
-            if bad:
-                break
-        if bad:
-            groups.remove(g)
-            for x in it:
-                x["cont"] = None
+                if min(pb[3], qb[3]) - max(pb[1], qb[1]) > 0.5 * min(pb[3] - pb[1], qb[3] - qb[1]):
+                    # 두 줄의 바탕색으로 각각 찾는다 — 왼쪽 상자 바탕(분홍)으로 보면 오른쪽 상자의 옅은 분홍 테두리가 바탕과 비슷해 안 보인다
+                    yy = (max(pb[1], qb[1]), min(pb[3], qb[3]))
+                    w = _walls(a, p["bg"], pb[2], qb[0], *yy) + _walls(a, q["bg"], pb[2], qb[0], *yy)
+                    if w:
+                        cuts.append((min(w), max(w)))
+        if not cuts:
+            continue
+        # 큰 네모를 벽에서 잘라 상자마다 따로 — 가운데 테두리(두 벽 사이)는 어느 상자에도 넣지 않는다
+        c = g["cont"]
+        xs = [c[0]]
+        for l0, r0 in sorted(set(cuts)):
+            xs += [l0, r0]
+        xs.append(c[2])
+        groups.remove(g)
+        for k in range(0, len(xs), 2):
+            x0, x1 = xs[k], xs[k + 1]
+            sub = [x for x in it if x0 <= (x["box"][0] + x["box"][2]) / 2 <= x1]
+            if not sub:
+                continue
+            nc = (x0, c[1], x1, c[3], c[4])
+            for x in sub:
+                x["cont"] = nc
+            groups.append({"cont": nc, "items": sub})
     loose = [x for x in L if not x["cont"]]
     by_id = {id(x["l"]): x for x in loose}
     for g in _group([x["l"] for x in loose], True):
