@@ -491,7 +491,7 @@ def _same_box(p, q) -> bool:
 def _wall_split(a, lines, fx, fy):
     """1.7.3: 낱말 사이에 도형 테두리(세로 벽)가 서 있으면 그 자리에서 줄을 나눈다. 인식기는 나란히 붙은 두 상자의 글을
     한 줄로 읽기도 해('Automatic optimization' 상자 + 오른쪽 'AutoPrompt; RLPrompt; …' 상자), 두 상자를 덮는 한 덩어리가 되어
-    번역문이 두 상자와 테두리 위에 걸쳐 쓰였다(2026-12-10 영어 논문 그림 5). 벽 = 줄 높이(위아래 15% 더)의 85% 넘게 바탕과 크게 다른 세로 화소열."""
+    번역문이 두 상자와 테두리 위에 걸쳐 쓰였다(2026-12-10 영어 논문 그림 5). 벽 = 줄 높이의 70% 넘게 바탕과 크게 다른 세로 화소열(둥근 상자는 모서리가 굽어 줄 위아래로 넓혀 재면 모자랐다)."""
     H, W = a.shape[:2]
     out = []
     for l in lines:
@@ -505,7 +505,7 @@ def _wall_split(a, lines, fx, fy):
         if (b["x1"] - b["x0"]) * fx < 1.5 * h:  # 세로로 쓴 줄은 건너뛴다
             out.append(l)
             continue
-        ya, yb = max(0, int(y0 - 0.15 * h)), min(H, int(np.ceil(y1 + 0.15 * h)))
+        ya, yb = max(0, int(round(y0))), min(H, int(round(y1)))  # 둥근 상자는 모서리가 굽어 줄 높이 안쪽만 곧다
         bg = figtext.ring_bg(a, (b["x0"] * fx, y0, b["x1"] * fx, y1))
         chunks, cur = [], [ws[0]]
         for p, q in zip(ws, ws[1:]):
@@ -513,7 +513,7 @@ def _wall_split(a, lines, fx, fy):
             wall = False
             if xb > xa and yb - ya >= 4:
                 col = np.abs(a[ya:yb, max(0, xa):min(W, xb)].astype(float) - bg).sum(axis=-1) > 120
-                wall = bool(col.size) and bool((col.mean(axis=0) >= 0.85).any())
+                wall = bool(col.size) and bool((col.mean(axis=0) >= 0.7).any())
             if wall:
                 chunks.append(cur)
                 cur = []
