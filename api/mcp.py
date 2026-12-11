@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.12"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.13"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -97,11 +97,12 @@ TOOLS = [
         "description": (
             "번역할 글 덩어리를 문서 순서대로 받는다(기본: 아직 번역문이 없는 것만, 한 번에 약 12,000자). 각 덩어리: id, page, kind(본문·제목·표 칸·그림 위 글·머리말), text. "
             "text의 태그(<b> 굵게, <i> 기울임, <sup> 위첨자, <sub> 아래첨자, <c1>… 다른 색)는 번역문에서도 같은 뜻의 낱말에 그대로 둘러 둔다. 줄바꿈(\\n)은 문단 나눔이라 그대로 둔다. "
-            "&lt; &gt; &amp;는 글자 < > &이다. 결과의 next_offset으로 이어 받는다."),
+            "&lt; &gt; &amp;는 글자 < > &이다. 결과의 next_offset으로 이어 받는다. "
+            "중국어·일본어 문서의 영어 덩어리(그림·표 제목의 영어판, 영문 초록)에는 other_lang 표시가 붙는다 — 같은 내용의 원어 덩어리가 따로 있으면 원문 그대로 넣어 번역본에 같은 제목이 두 번 나오지 않게 한다."),
         "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {
             "doc_id": {"type": "string"},
             "pages": {"type": "string", "description": "쪽 범위(예: 1-3, 5) — PDF만"},
-            "offset": {"type": "integer 중국어·일본어 문서의 영어 덩어리(그림·표 제목의 영어판, 영문 초록)에는 other_lang 표시가 붙는다 — 같은 내용의 원어 덩어리가 따로 있으면 원문 그대로 넣어 번역본에 같은 제목이 두 번 나오지 않게 한다.", "description": "이어 받을 위치(앞 결과의 next_offset)"},
+            "offset": {"type": "integer", "description": "이어 받을 위치(앞 결과의 next_offset)"},
             "max_chars": {"type": "integer", "description": "한 번에 받을 글자 수(기본 12000, 최대 40000)"},
             "max_segments": {"type": "integer", "description": "한 번에 받을 덩어리 수(기본 120, 최대 400)"},
             "pending_only": {"type": "boolean", "description": "아직 번역문이 없는 것만(기본 true)"},
@@ -542,11 +543,15 @@ def t_segments(a):
     out, used, i = [], 0, off
     # 1.7.11: 중국어·일본어 문서 안의 영어 덩어리(그림·표 제목의 영어판 'Fig. 1 …', 영문 초록·참고문헌)는 같은 내용의 원어
     # 덩어리가 따로 있어, 둘 다 번역하면 번역본에 같은 제목이 두 번 나온다(2026-12-11 '그림 1'·'Fig. 1' 지적). 표시만 해 준다
-    cjk_main = m.get("cjk_main")
+    # 1.7.13: 글자 수로 견주면(1.7.11) 영어 참고문헌·영문 초록이 긴 중국어 논문이 '영어 문서'로 잡혀 표시가 하나도 붙지 않았다
+    # (2026-12-11 중국어 논문 — 한자 대 라틴 글자). 한자 한 글자가 영어 낱말 하나쯤이라 글자 수 비교는 맞지 않는다.
+    # 한자·가나가 든 덩어리가 본문·제목 덩어리의 15% 이상이면 중국어·일본어 문서로 본다(시험: 중국어 논문 26% — 영어 참고문헌이
+    # 한 편씩 덩어리라 낮게 나옴, 일본어 논문 48%, 영어 논문 0%)
+    cjk_main = m.get("cjk_main2")
     if cjk_main is None:
-        cj = sum(len(_CJK.findall(x["text"])) for x in segs if x["translate"])
-        la = sum(len(_LAT.findall(x["text"])) for x in segs if x["translate"])
-        cjk_main = m["cjk_main"] = bool(cj > la)
+        body = [x for x in segs if x["translate"] and not x.get("ocr") and x["kind"] != "header_footer"]
+        cj = sum(1 for x in body if _CJK.search(x["text"]))
+        cjk_main = m["cjk_main2"] = bool(body) and cj >= 0.15 * len(body)
     while i < len(pool) and len(out) < nmax and (not out or used + pool[i]["chars"] <= cap):
         s = pool[i]
         row = {"id": s["id"], "kind": KIND_NOTE.get(s["kind"], s["kind"]), "text": s["text"]}
