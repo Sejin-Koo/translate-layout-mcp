@@ -491,7 +491,7 @@ def _same_box(p, q) -> bool:
 def _wall_split(a, lines, fx, fy):
     """1.7.3: 낱말 사이에 도형 테두리(세로 벽)가 서 있으면 그 자리에서 줄을 나눈다. 인식기는 나란히 붙은 두 상자의 글을
     한 줄로 읽기도 해('Automatic optimization' 상자 + 오른쪽 'AutoPrompt; RLPrompt; …' 상자), 두 상자를 덮는 한 덩어리가 되어
-    번역문이 두 상자와 테두리 위에 걸쳐 쓰였다(2026-12-10 영어 논문 그림 5). 벽 = 줄 높이의 70% 넘게 바탕과 크게 다른 세로 화소열(둥근 상자는 모서리가 굽어 줄 위아래로 넓혀 재면 모자랐다)."""
+    번역문이 두 상자와 테두리 위에 걸쳐 쓰였다(2026-12-10 영어 논문 그림 5). 벽 = 두 낱말이 함께 차지한 글자 띠의 80% 넘게 찬 세로 화소열 — 틈 안에서 양옆이 비어 있고, 위아래로 띠 높이의 1.4배 넘게 이어지는 덩어리(상자 테두리)여야 한다."""
     H, W = a.shape[:2]
     out = []
     for l in lines:
@@ -505,15 +505,34 @@ def _wall_split(a, lines, fx, fy):
         if (b["x1"] - b["x0"]) * fx < 1.5 * h:  # 세로로 쓴 줄은 건너뛴다
             out.append(l)
             continue
-        ya, yb = max(0, int(round(y0))), min(H, int(round(y1)))  # 둥근 상자는 모서리가 굽어 줄 높이 안쪽만 곧다
         bg = figtext.ring_bg(a, (b["x0"] * fx, y0, b["x1"] * fx, y1))
         chunks, cur = [], [ws[0]]
         for p, q in zip(ws, ws[1:]):
             xa, xb = int(np.floor(p["bbox"]["x1"] * fx)), int(np.ceil(q["bbox"]["x0"] * fx))
+            # 두 낱말이 함께 차지한 높이(글자 띠)만 본다 — 줄 상자는 위아래로 넓고, 둥근 상자 테두리는 모서리가 굽어 띠 안쪽만 곧다
+            ya = max(0, int(round(max(p["bbox"]["y0"], q["bbox"]["y0"]) * fy)))
+            yb = min(H, int(round(min(p["bbox"]["y1"], q["bbox"]["y1"]) * fy)))
             wall = False
-            if xb > xa and yb - ya >= 4:
-                col = np.abs(a[ya:yb, max(0, xa):min(W, xb)].astype(float) - bg).sum(axis=-1) > 120
-                wall = bool(col.size) and bool((col.mean(axis=0) >= 0.7).any())
+            if xb - xa >= 3 and yb - ya >= 3:
+                fr = (np.abs(a[ya:yb, max(0, xa):min(W, xb)].astype(float) - bg).sum(axis=-1) > 120).mean(axis=0)
+                # 벽: 띠의 80% 넘게 찬 세로 화소열이고, 틈 안에서 그 양옆에 빈 화소열(20% 이하)이 있어야 한다 — 인식 상자가 글자를
+                # 조금 덜 감싸 틈에 들어온 글자 획(M의 세로획)은 옆이 비어 있지 않다(1.7.4에서 'LLM | utilization'이 잘림)
+                cand = [c for c in np.flatnonzero(fr >= 0.8) if (fr[:c] <= 0.2).any() and (fr[c + 1:] <= 0.2).any()]
+                if cand:
+                    # 도형 테두리는 글자 띠보다 훨씬 위아래로 이어진다(상자 윗변·아랫변까지) — 글자 획은 띠 안에서 끝난다
+                    bh = yb - ya
+                    ra, rb = max(0, int(ya - 1.5 * bh)), min(H, int(yb + 1.5 * bh))
+                    ca, cb = max(0, xa - 2), min(W, xb + 2)
+                    lab = figtext._labels(np.abs(a[ra:rb, ca:cb].astype(float) - bg).sum(axis=-1) > 120)
+                    for c in cand:
+                        ids = set(np.unique(lab[ya - ra:yb - ra, c + max(0, xa) - ca])) - {0}
+                        for i in ids:
+                            rr = np.flatnonzero((lab == i).any(axis=1))
+                            if rr.max() - rr.min() + 1 > 1.4 * bh:
+                                wall = True
+                                break
+                        if wall:
+                            break
             if wall:
                 chunks.append(cur)
                 cur = []
