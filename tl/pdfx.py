@@ -1440,10 +1440,11 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
                         if o is not s and ob[3] <= sb.y0 + 0.5 * sb.height and min(ob[2], sb.x1) - max(ob[0], sb.x0) > 1:
                             top = max(top, min(room.y0, ob[3] - 0.1 * s["size"]))
                     room = pymupdf.Rect(room.x0, top, room.x1, room.y1)
-            if changed and keep_words and s.get("align") == "justify" and _long_token(plain(t), s["size"]) > 0.3 * room.width:
+            if changed and keep_words and s.get("align") == "justify" and _long_token(plain(t), s["size"]) > 0.4 * room.width:
                 # 1.7.12: 한국어는 낱말을 줄 끝에서 쪼개지 않게 묶는데, 'Mamba[72]·Mamba-2[89]'처럼 띄어쓰기 없는 긴 영문 묶음이
                 # 다음 줄로 넘어가면 앞 줄이 양쪽 맞춤으로 크게 벌어졌다(2026-12-11 영어 논문 7쪽 '벌점을    더하는    것과').
-                # 글 배치기는 띄어쓰기에서만 줄을 바꾸므로(폭 없는 띄어쓰기도 빈칸으로 그려짐 — 실측) 그런 덩어리는 왼쪽 맞춤으로 둔다
+                # 글 배치기는 띄어쓰기에서만 줄을 바꾸므로(폭 없는 띄어쓰기도 빈칸으로 그려짐 — 실측) 그런 덩어리는 왼쪽 맞춤으로 둔다.
+                # 1.7.14: 기준 30%→40% — 좁은 단(약 23글자)에서는 7음절 한국어 낱말도 30%를 넘어 보통 문단까지 왼쪽 맞춤이 됐다
                 s = dict(s, align="left")
             rows.append({"seg": s, "room": room, "html": body, "css": _css(s), "changed": changed})
         if not all_text:  # PDF: 번역하지 않은 인식 글은 보이지 않는 글자 층으로(그림은 그대로, 찾기·복사만 되게)
