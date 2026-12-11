@@ -1109,6 +1109,27 @@ def _row_items(lines, others=None, marks=None) -> list[list[dict]]:
     return out
 
 
+def _split_rules(lines, rules) -> list[list[dict]]:
+    """1.7.16: 표 칸 묶음 안에서 위아래 줄 사이에 가로 괘선이 지나가면 다른 행 — 마지막 두 행('D …やや乏しい．'·'E …されていない．')이
+    한 칸으로 묶여 번역문이 한 덩어리로 흘렀다(2026-12-11 일본어 논문 표 1)."""
+    if len(lines) < 2 or not rules:
+        return [lines]
+    ls = sorted(lines, key=lambda l: pymupdf.Rect(l["bbox"]).y0)
+    out, cur = [], [ls[0]]
+    for a, b in zip(ls, ls[1:]):
+        ra, rb = pymupdf.Rect(a["bbox"]), pymupdf.Rect(b["bbox"])
+        x0, x1 = max(ra.x0, rb.x0), min(ra.x1, rb.x1)
+        cut = x1 > x0 and rb.y0 > ra.y1 - 1 and any(ra.y1 - 1.5 <= (t.y0 + t.y1) / 2 <= rb.y0 + 1.5 and t.x0 <= x0 + 1 and t.x1 >= x1 - 1
+                                                    for t in rules)
+        if cut:
+            out.append(cur)
+            cur = [b]
+        else:
+            cur.append(b)
+    out.append(cur)
+    return out
+
+
 def _table_clusters(lines) -> list[list[dict]]:
     """표 영역의 줄을 칸 단위로 묶는다 — 읽는 방향 범위가 겹치고 줄 간격이 가까우면 같은 칸."""
     parts = [p for l in lines for p in _split_line(l) if any(sp["text"].strip() for sp in p["spans"])]
@@ -1243,10 +1264,11 @@ def extract(data: bytes, ocr: dict | None = None) -> dict:
                     break
         allparts = [p for b in blocks for l in b.get("lines", []) for p in _split_line(l)]
         dw = _drawings(page) if blocks else {"thin": [], "vert": [], "marks": [], "shapes": []}
+        hl = _hlines(page) if regions else []
         for rot, reg, gblocks in regions:
             pool = [l for b in gblocks for l in b["lines"] if _line_rot(l) == rot]
             for cl0 in _table_clusters(pool):
-                for cl in _row_items(cl0, allparts, dw["marks"]):
+                for cl in [c for part in _split_rules(cl0, hl) for c in _row_items(part, allparts, dw["marks"])]:
                     seg = _make_seg(cl, f"p{pno + 1}-{n + 1}", pno, "table", img_rects)
                     if seg:
                         seg["region"] = [round(v, 2) for v in reg]
@@ -1354,6 +1376,25 @@ def _unframe(f, rot) -> pymupdf.Rect:
     if rot == 180:
         return pymupdf.Rect(-X1, -Y1, -X0, -Y0)
     return pymupdf.Rect(X0, Y0, X1, Y1)
+
+
+def _hlines(page) -> list:
+    """1.7.16: 쪽의 가로 괘선(표 행 구분선 포함 — _drawings의 thin은 세로선에 닿은 상자 변을 빼므로 따로 모음)."""
+    out = []
+    try:
+        drs = page.get_drawings()
+    except Exception:  # noqa: BLE001
+        return out
+    for dr in drs:
+        for it in dr.get("items", []):
+            if it[0] == "l" and abs(it[1].y - it[2].y) < 0.5 and abs(it[1].x - it[2].x) >= 6:
+                y = (it[1].y + it[2].y) / 2
+                out.append(pymupdf.Rect(min(it[1].x, it[2].x), y - 0.3, max(it[1].x, it[2].x), y + 0.3))
+            elif it[0] == "re":
+                r = pymupdf.Rect(it[1])
+                if r.height <= 1.6 and r.width >= 6:
+                    out.append(r)
+    return out
 
 
 def _vlines(page) -> list:
