@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.21"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.22"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -775,6 +775,7 @@ def t_patch(a):
     if m.get("kind") != "pdf":
         raise ValueError("doc_patch는 PDF 원본만")
     segs = _segs(doc_id)
+    used = {x["id"] for x in segs} | set(m.get("patch_ids") or [])  # 1.7.22: 뺀 덧쓰기 id도 다시 쓰지 않는다
     rm = {str(x) for x in (a.get("remove") or [])}
     if rm:
         segs = [x for x in segs if not (x.get("patch") and x["id"] in rm)]
@@ -784,7 +785,6 @@ def t_patch(a):
         items = json.loads(items)
     src = store.get_bytes(f"src:{doc_id}")
     d0 = pymupdf.open(stream=src, filetype="pdf")
-    used = {x["id"] for x in segs}
     added, tr, bad = [], {}, []
     for it in items:
         try:
@@ -815,6 +815,7 @@ def t_patch(a):
         tr[sid] = txt
         added.append({"id": sid, "page": pg, "bbox": [round(v, 1) for v in r], "bg": bg})
     m["seg_n"] = store.put_bytes(f"seg:{doc_id}", json.dumps(segs, ensure_ascii=False).encode())
+    m["patch_ids"] = sorted(i for i in used if "-a" in i)
     if tr:
         store.hset(f"tr:{doc_id}", tr)
     _touch(doc_id, m)
