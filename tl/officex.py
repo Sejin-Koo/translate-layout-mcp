@@ -87,7 +87,7 @@ def _layout(data: bytes, segs, tr, target_lang, dpi):
             text = tr.get(s["id"]) if r["changed"] else s["text"]
             if s.get("ocr") and not str(text or "").strip():  # 일부러 비운 인식 글(덧쓰기로 대신함)은 글상자를 만들지 않는다
                 continue
-            rows.append({"id": s["id"], "rect": rect, "rot": rot, "size": math.floor(max(4, s["size"] * r.get("scale", 1) * _malgun_k(text)) * 2) / 2,
+            rows.append({"id": s["id"], "rect": rect, "rot": rot, "size": math.floor(max(3, s["size"] * r.get("scale", 1) * _malgun_k(text)) * 2) / 2,  # 1.8.7: 최소 4→3pt — PDF는 그림 노드 글을 3.5pt대로 줄여 넣는데 Word만 4pt로 막혀 줄이 넘쳤다
                          "align": s["align"], "bold": s["bold"], "italic": s["italic"], "lh": s.get("lh"),
                          "paras": runs(text, s.get("colors", {}), s["color"]), "color": s["color"].lstrip("#"),
                          "overflow": r.get("spare", 0) < 0})
