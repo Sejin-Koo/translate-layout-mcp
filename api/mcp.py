@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.16"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.17"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -135,6 +135,20 @@ TOOLS = [
             "keep_hours": {"type": "integer", "description": "결과 파일만 이 시간(1~24) 동안 남기고 원본·덩어리·번역문은 바로 지운다 — 클라우드 번역처럼 나중에 doc_files로 받을 때. 이 뒤로는 고쳐 넣거나 다시 만들 수 없다"},
             "target_lang": {"type": "string"},
             "filename": {"type": "string", "description": "만들 파일 이름(확장자 빼고). 기본: 원래 이름_언어"}}},
+    },
+    {
+        "name": "doc_preview",
+        "description": (
+            "PDF 번역 결과(마지막 doc_build로 만든 PDF)의 쪽을 그림으로 돌려준다 — 원문과 나란히(view=both, 기본) 보고 그림 속에 원문 글자가 남았는지, "
+            "글이 겹치거나 칸을 넘었는지, 선·체크 표시·도형이 지워졌는지를 눈으로 확인한다. 점검(check)은 덩어리로 들어간 글만 보므로 "
+            "글자 인식이 놓친 그림 속 글·지워진 선은 이 그림으로만 보인다. page는 원문 쪽 번호. focus=figures면 그 쪽의 그림 부분만 크게(그림마다 한 장), "
+            "bbox=[x0,y0,x1,y1](pt, 원문 쪽 좌표 — doc_segments(detail=true)의 bbox)면 그 부분만 크게. 그림을 볼 수 없는 호출자에게는 쓸모가 없다."),
+        "inputSchema": {"type": "object", "required": ["doc_id", "page"], "properties": {
+            "doc_id": {"type": "string"},
+            "page": {"type": "integer", "description": "원문 쪽 번호(1부터)"},
+            "view": {"type": "string", "enum": ["both", "translated", "original"], "description": "both(기본): 왼쪽 원문·오른쪽 번역본"},
+            "focus": {"type": "string", "enum": ["page", "figures"], "description": "page(기본): 쪽 전체, figures: 그림 부분만 크게"},
+            "bbox": {"type": "array", "items": {"type": "number"}, "description": "확대할 부분 [x0,y0,x1,y1](pt)"}}},
     },
     {
         "name": "doc_files",
@@ -649,6 +663,7 @@ def t_build(a):
                 orig = sel or list(range(1, (m["pages"] or 0) + 1))
                 labels = {i: str(a["page_label"]).replace("{n}", str(p)) for i, p in enumerate(orig)}
             out, rep = pdfx.build(data, segs, tr, lang, labels)
+            m["built_pages"] = sel or list(range(1, (m["pages"] or 0) + 1))  # 1.7.17: doc_preview가 원문 쪽 → 결과 쪽을 찾는다
             report["pdf"] = {"shrunk": len(rep["shrunk"]), "shrunk_ids": [x["id"] for x in rep["shrunk"] if x["scale"] < 0.8][:30],
                              "overflow_ids": rep["overflow"][:30], "overlap_pairs": rep.get("overlap", [])[:30]}
             if stage:
@@ -711,6 +726,102 @@ def t_build(a):
                 "check": report, "next": ("다음 쪽 묶음을 stage로 만드세요" if done < (m["pages"] or 0) else
                                           "doc_build(doc_id, formats, merge=true)로 한 파일로 합치세요")}
     return _finish(doc_id, m, files, report, a)
+
+
+PREVIEW_W = 1400  # 한 장 그림의 가로 화소 상한(쪽 전체 나란히 보기 — 원문·번역 각 700화소 안팎)
+
+
+def t_preview(a):
+    """1.7.17: 결과 쪽 그림(원문과 나란히). 번역 서버 점검은 덩어리로 들어간 글만 보므로, 글자 인식이 놓쳐 그림에 남은 원문 글자·지워진 선·
+    체크 표시는 사람이 쪽 그림을 봐야 찾는다 — 계정은 셸로 쪽을 그려 고쳤고 업무 에이전트는 그림을 볼 수 없어 그대로 나갔다(2026-12-11 시험 36)."""
+    import pymupdf
+    doc_id = a["doc_id"]
+    m = _meta(doc_id, work=False)  # keep_hours로 결과만 남긴 문서도 번역 쪽은 볼 수 있다
+    if m.get("kind") != "pdf":
+        raise ValueError("doc_preview는 PDF 원본의 PDF 결과만 그립니다 — Word·PPT 등은 파일을 받아 확인하세요")
+    pg = int(a.get("page") or 0)
+    built = m.get("built_pages") or []
+    out = store.get_bytes(f"out:{doc_id}:pdf")
+    view = a.get("view") or "both"
+    if view != "original" and (out is None or pg not in built):
+        raise ValueError(f"{pg}쪽이 든 PDF 결과가 없습니다 — doc_build(formats에 pdf, pages에 이 쪽)를 먼저 부르세요"
+                         + (f" (마지막으로 만든 쪽: {_ranges(built)})" if built else ""))
+    src = store.get_bytes(f"src:{doc_id}")
+    if view != "translated" and src is None:
+        if view == "original":
+            raise ValueError("원본이 지워졌습니다(keep_hours로 결과만 남긴 문서) — view=translated로 보세요")
+        view = "translated"
+    docs = []
+    if view in ("both", "original"):
+        d0 = pymupdf.open(stream=src, filetype="pdf")
+        if not 1 <= pg <= len(d0):
+            raise ValueError(f"page는 1~{len(d0)}")
+        docs.append(("원문", d0[pg - 1]))
+    if view in ("both", "translated"):
+        d1 = pymupdf.open(stream=out, filetype="pdf")
+        docs.append(("번역", d1[built.index(pg)]))
+    base = docs[0][1].rect
+    clips = []
+    if a.get("bbox"):
+        b = [float(x) for x in a["bbox"]][:4]
+        if len(b) != 4:
+            raise ValueError("bbox는 [x0,y0,x1,y1]")
+        clips = [pymupdf.Rect(b) + (-6, -6, 6, 6)]
+    elif a.get("focus") == "figures":
+        pa = abs(base)
+        for i in docs[0][1].get_image_info():
+            r = pymupdf.Rect(i["bbox"]) & base
+            if abs(r) > 0.02 * pa and all(abs(r & c) < 0.5 * abs(r) for c in clips):
+                clips.append(r + (-4, -4, 4, 4))
+        if not clips:
+            raise ValueError(f"{pg}쪽에서 그림을 찾지 못했습니다 — focus=page나 bbox로 보세요")
+        clips = clips[:4]
+    else:
+        clips = [base]
+    content, notes = [], []
+    for c in clips:
+        c = c & base
+        per = PREVIEW_W / len(docs)
+        zoom = min(per / max(c.width, 1), 3.0)
+        if c == base:
+            zoom = min(zoom, 1.4)
+        ims = [d.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=c, alpha=False) for _, d in docs]
+        if len(ims) == 2:
+            gap = 12
+            w, h = ims[0].width + gap + ims[1].width, max(ims[0].height, ims[1].height)
+            canvas = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, w, h), False)
+            canvas.clear_with(150)
+            ims[0].set_origin(0, 0)
+            ims[1].set_origin(ims[0].width + gap, 0)
+            canvas.copy(ims[0], ims[0].irect)
+            canvas.copy(ims[1], ims[1].irect)
+            pix = canvas
+        else:
+            pix = ims[0]
+        jpg = pix.tobytes("jpeg", jpg_quality=72)
+        content.append({"type": "image", "data": base64.b64encode(jpg).decode(), "mimeType": "image/jpeg"})
+        notes.append(f"[{round(c.x0)},{round(c.y0)},{round(c.x1)},{round(c.y1)}]pt {pix.width}x{pix.height}")
+    label = " · ".join(n for n, _ in docs)
+    content.append({"type": "text", "text": json.dumps({
+        "page": pg, "view": f"{label}({'왼쪽 원문 · 오른쪽 번역' if len(docs) == 2 else label})", "images": notes,
+        "look_for": "번역 쪽에 남은 원문 글자(그림 속 포함), 글 겹침·칸 넘침, 지워진 선·체크 표시·도형·축 눈금, 원문에 없는 기호",
+        "fix": "덩어리 번역문을 고치려면 doc_put(같은 id) → doc_build → 다시 doc_preview. 글자 인식이 놓친 그림 속 글은 덩어리가 없어 고칠 수 없다 — 답변에 그 쪽·그림과 남은 원문 글을 적는다"},
+        ensure_ascii=False)})
+    if not m.get("final"):
+        _touch(doc_id, m)
+    return {"_content": content}
+
+
+def _ranges(ps):
+    out, i = [], 0
+    ps = sorted(ps)
+    while i < len(ps):
+        j = i
+        while j + 1 < len(ps) and ps[j + 1] == ps[j] + 1:
+            j += 1
+        out.append(str(ps[i]) if i == j else f"{ps[i]}-{ps[j]}")
+        i = j + 1
+    return ",".join(out)
 
 
 def _store_out(doc_id, f, fname, out):
@@ -857,7 +968,7 @@ def t_close(a):
 
 
 HANDLERS = {"doc_upload": t_upload, "doc_open": t_open, "doc_segments": t_segments, "doc_put": t_put,
-            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close}
+            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close, "doc_preview": t_preview}
 
 
 def call_tool(name: str, a: dict) -> dict:
@@ -865,6 +976,8 @@ def call_tool(name: str, a: dict) -> dict:
     if not h:
         return {"content": [_text(f"알 수 없는 도구: {name}")], "isError": True}
     res = h(a)
+    if isinstance(res, dict) and "_content" in res:  # 그림을 돌려주는 도구(doc_preview)
+        return {"content": res["_content"]}
     res = {k: v for k, v in res.items() if v is not None}
     return {"content": [_text(res)]}
 
