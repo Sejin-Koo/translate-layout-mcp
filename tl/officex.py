@@ -193,7 +193,9 @@ def _wrun(t, b, i, sup, sub, col, size):
 
 
 def _anchor(rid_or_none, idx, x, y, w, h, inner, behind, rot=0, name="s"):
-    rot_attr = f' rot="{int(((360 - rot) % 360) * 60000)}"' if rot else ""
+    # 1.8.4: 세로 글(90·270도)은 도형을 돌리지 않고 글 방향(vert)으로 — 도형 회전은 LibreOffice 등에서 무시돼 가로 글로 보였다
+    vert = {90: "vert270", 270: "vert"}.get(rot % 360, "horz") if rot else "horz"
+    rot_attr = f' rot="{int(((360 - rot) % 360) * 60000)}"' if rot and vert == "horz" else ""
     common = (f'<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{idx + 2}" '
               f'behindDoc="{1 if behind else 0}" locked="0" layoutInCell="1" allowOverlap="1">'
               f'<wp:simplePos x="0" y="0"/>'
@@ -216,8 +218,8 @@ def _anchor(rid_or_none, idx, x, y, w, h, inner, behind, rot=0, name="s"):
          f'<wps:spPr><a:xfrm{rot_attr}><a:off x="0" y="0"/><a:ext cx="{int(w)}" cy="{int(h)}"/></a:xfrm>'
          f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr>'
          f'<wps:txbx><w:txbxContent>{inner}</w:txbxContent></wps:txbx>'
-         f'<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t" anchorCtr="0">'
-         f'{"<a:noAutofit/>" if behind else "<a:spAutoFit/>"}</wps:bodyPr></wps:wsp></a:graphicData></a:graphic>')
+         f'<wps:bodyPr rot="0" vert="{vert}" wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t" anchorCtr="0">'
+         f'{"<a:noAutofit/>" if behind or rot else "<a:spAutoFit/>"}</wps:bodyPr></wps:wsp></a:graphicData></a:graphic>')
     return (f'<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>{common}{g}</wp:anchor></w:drawing>'
             f'</mc:Choice></mc:AlternateContent></w:r>')
 
@@ -254,9 +256,7 @@ def to_docx(data: bytes, segs, tr, target_lang: str = "ko", dpi: int = 150, page
         idx += 1
         for r in pg["rows"]:
             rc = r["rect"]
-            w, h = rc.width, rc.height
-            if r["rot"] in (90, 270):
-                w, h = h, w
+            w, h = rc.width, rc.height  # 1.8.4: 세로 글은 글 방향(vert)으로 쓰므로 상자는 쪽에 놓인 모양 그대로(돌리지 않음)
             cx, cy = (rc.x0 + rc.x1) / 2, (rc.y0 + rc.y1) / 2
             lh = int(round(min(max(r["lh"] or 1.2, 1.0), 1.9) * r["size"] * 20))
             ps = []
