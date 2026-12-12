@@ -1575,7 +1575,12 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
                 # 글 배치기는 띄어쓰기에서만 줄을 바꾸므로(폭 없는 띄어쓰기도 빈칸으로 그려짐 — 실측) 그런 덩어리는 왼쪽 맞춤으로 둔다.
                 # 1.7.14: 기준 30%→40% — 좁은 단(약 23글자)에서는 7음절 한국어 낱말도 30%를 넘어 보통 문단까지 왼쪽 맞춤이 됐다
                 s = dict(s, align="left")
-            rows.append({"seg": s, "room": room, "html": body, "css": _css(s), "changed": changed})
+            wide = None
+            if vl and s.get("region") and s.get("lh") is not None:  # 1.7.17: 세로선 앞으로 줄인 자리에 안 들어가면 넓은 자리로 다시 쓴다
+                w0 = _room(s, items, page.cropbox, imgs)
+                if w0.x1 > room.x1 + 0.5:
+                    wide = pymupdf.Rect(room.x0, room.y0, w0.x1, room.y1)
+            rows.append({"seg": s, "room": room, "html": body, "css": _css(s), "changed": changed, "wide": wide})
         if not all_text:  # PDF: 번역하지 않은 인식 글은 보이지 않는 글자 층으로(그림은 그대로, 찾기·복사만 되게)
             for s in items:
                 if s.get("ocr") and not (s["id"] in tr and _norm(tr[s["id"]]) != _norm(s["text"])):
@@ -1879,8 +1884,19 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
             if s.get("ocr") and s["id"] not in cleaned:  # 그림에서 지우지 못한 글자: 바탕색으로 덮는다
                 rc = (pymupdf.Rect(s["bbox"]) + (-0.6, -0.5, 0.6, 0.6)) & page.cropbox  # 둘레 선을 덮지 않게 조금만 넓힘
                 page.draw_rect(rc, color=None, fill=_rgb(s["ocr"]["bg"]), overlay=True)
+            if r.get("wide") is not None:  # 1.7.17: 먼저 칸 세로선 안에 맞춰 보고, 띄어쓰기 없는 긴 글처럼 안 들어가면 넓은 자리로
+                tmp = pymupdf.open()
+                tp = tmp.new_page(width=page.rect.width, height=page.rect.height)
+                sp0, _ = tp.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch, scale_low=0.5)
+                tmp.close()
+                if sp0 < 0:
+                    r["room"] = r["wide"]
             spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
                                                scale_low=0.4 if s.get("ocr") else 0.5, rotate=r["seg"].get("rot", 0))
+            if spare < 0 and not s.get("ocr"):
+                # 1.7.17: 넘치면 아무것도 쓰지 않아 칸이 비었다(원문은 이미 지움) — 더 줄여서라도 쓰고 넘침으로 알린다
+                spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
+                                                   scale_low=0.25, rotate=r["seg"].get("rot", 0))
             if spare < 0 and s.get("ocr"):
                 # 1.4.0: 인식한 글은 원래 글자를 이미 지웠으므로 넘친다고 비워 두면 그 자리가 빈칸이 된다 — 얼마든 줄여서라도 쓴다
                 spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
