@@ -413,6 +413,12 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
         tight[max(0, ty0):max(0, ty1), max(0, tx0):max(0, tx1)] = True
         m &= ~(r2 & ~tight)
         crossing = bool((rk & tight).any())
+    # 1.8.0: 범례 색 표시(동그라미·네모)처럼 글자색과 다른 색의 작은 덩어리는 남긴다 — 인식 상자가 범례 표시까지 덮으면
+    # 바탕과 다른 화소를 모두 지워 표시가 사라졌다(2026-12-12 중국어 논문 그림 1: '目标检测/分割'·'场景描述/问答' 앞 노랑·하늘색 원).
+    # 바탕→글자색 선에서 벗어난 색(text_mask가 거르는 색)이면서 글자 높이의 30% 넘게 뭉친 덩어리만 — 압축 얼룩·번짐은 작아서 지워진다.
+    mk = _markers(blk, bg, fg, h)
+    if mk is not None:
+        m &= ~mk
     # 1.7.3: 글 상자를 지나는 가는 곡선·화살표는 남긴다(곧은 선은 위 '긴 선'이 지킨다)
     # 1.7.23: 곧은 선(테두리)은 빼고 본다 — 테두리에 닿은 글자가 테두리와 한 덩어리가 되어 '곡선'으로 남았다(칸 안쪽 지우기를
     # 글자 높이 기준으로 바꾼 뒤 임상 논문 흐름도 'Allocated'가 남음)
@@ -443,6 +449,39 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
             out[r] = np.median(v, axis=0)
     blk[m] = np.round(out[oy:oy + m.shape[0], ox:ox + m.shape[1]][m]).astype(np.uint8)
     return True
+
+
+def _markers(blk: np.ndarray, bg, fg, h: float):
+    """글자색이 아닌 색으로 칠한 작은 도형(범례 표시) 화소 — 없으면 None."""
+    p = blk.astype(float)
+    dist = np.abs(p - bg).sum(axis=-1)
+    v = np.asarray(fg, float) - np.asarray(bg, float)
+    n2 = float((v * v).sum()) or 1.0
+    q = p - bg
+    t = (q @ v) / n2
+    perp = np.sqrt(np.maximum(0.0, (q * q).sum(axis=-1) - t * t * n2))
+    sat = p.max(axis=-1) - p.min(axis=-1)
+    fsat = float(np.max(fg) - np.min(fg))
+    # 글자가 무채색이면 채도 있는 화소는 글자가 아니다(옅은 하늘색 표시도 잡히게). 글자가 색 글자면 글자색 선에서 벗어난 것만
+    off = (dist > 40) & (((sat > 35) & (fsat < 30)) | ((perp > max(40.0, 0.2 * np.sqrt(n2))) & (sat > 35)))
+    if off.sum() < max(6, 0.04 * h * h):
+        return None
+    lab = _labels(off)
+    keep = np.zeros(off.shape, bool)
+    for k in np.unique(lab[lab > 0]):
+        ys, xs = np.nonzero(lab == k)
+        hh, ww = ys.max() - ys.min() + 1, xs.max() - xs.min() + 1
+        if hh >= 0.3 * h and ww >= 0.3 * h and len(ys) >= 0.5 * hh * ww and hh <= 2.5 * h and ww <= 2.5 * h:
+            keep[ys.min():ys.max() + 1, xs.min():xs.max() + 1] |= (lab[ys.min():ys.max() + 1, xs.min():xs.max() + 1] == k)
+    if not keep.any():
+        return None
+    k2 = keep.copy()  # 가장자리 번짐(바탕과 섞인 테두리 화소)까지
+    for _ in range(2):
+        g = k2.copy()
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            g |= np.roll(np.roll(k2, dy, 0), dx, 1)
+        k2 = g & (dist > 15)
+    return k2 | keep
 
 
 def hexc(c) -> str:

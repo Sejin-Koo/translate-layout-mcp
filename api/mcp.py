@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.27"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.8.0"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -55,7 +55,8 @@ INSTRUCTIONS = (
     "덩어리의 <c1>·<c2>는 원문에서 서식(색·링크·글꼴 등)이 다른 부분이라 같은 뜻의 낱말에 그대로 둘러 둡니다. "
     "덩어리 글의 <b>·<i>·<sup>·<sub>·<c1> 같은 태그는 같은 뜻의 낱말에 그대로 둘러 두고, 숫자·기호·인용 번호·약어는 바꾸지 않습니다. "
     "글자 정보가 없는 스캔 쪽·그림 파일(JPG·PNG)과 PDF 그림 속 글자는 웹 읽기 서버의 글자 인식으로 꺼냅니다(덩어리 종류 '인식' — 숫자·이름 대조 필요). "
-    "번역하지 않고 doc_build를 부르면 스캔본을 고칠 수 있는 Word·PPT(그리고 글자 찾기가 되는 PDF)로 바꿔 줍니다."
+    "번역하지 않고 doc_build를 부르면 스캔본을 고칠 수 있는 Word·PPT(그리고 글자 찾기가 되는 PDF)로 바꿔 줍니다. "
+    "여러 문서의 결과(고른 쪽·슬라이드·시트)를 PDF·Word·PPT·엑셀 하나로 합칠 때는 doc_combine을 씁니다."
 )
 
 KIND_NOTE = {"body": "본문", "heading": "제목", "table": "표 칸", "figure_text": "그림 속 글(인식)", "scan_text": "스캔 글(인식)",
@@ -182,6 +183,24 @@ TOOLS = [
         "inputSchema": {"type": "object", "required": ["upload_id"], "properties": {
             "upload_id": {"type": "string"},
             "filename": {"type": "string", "description": "파일 이름(확장자 포함 — 빼면 올릴 때 이름)"}}},
+    },
+    {
+        "name": "doc_combine",
+        "description": (
+            "doc_build로 만든 여러 문서의 결과 파일을 한 파일로 합친다(PDF·Word·PPT·엑셀) — 여러 논문의 그림 쪽을 PDF 하나로, 여러 번역본을 Word 하나로, "
+            "여러 발표 자료를 PPT 하나로, 여러 엑셀의 시트를 엑셀 하나로. parts는 합칠 차례대로 [{doc_id, pages, sheets}]. "
+            "pages는 원문 쪽 번호(PDF 원본) 또는 슬라이드 번호(PPT 원본) — 빼면 결과 파일 전체. sheets는 엑셀 시트 이름(빼면 전체). "
+            "합칠 형식의 결과 파일이 아직 없는 문서는 이 도구가 그 형식으로 먼저 만든다(원본이 남아 있을 때 — keep_hours로 결과만 남긴 문서는 남긴 형식만 쓸 수 있음). "
+            "PDF 원본은 pdf·docx·pptx로, Word·PPT·엑셀 원본은 같은 형식끼리만 합친다(형식을 바꾸는 변환은 없음). Word 원본은 쪽을 고를 수 없다. "
+            "엑셀은 셀 값·서식·병합·열 너비를 옮기고 차트·그림은 옮기지 못한다(dropped로 알림). 결과: 받기 주소(1시간)와 새 doc_id — doc_files로 다시 받고 doc_close로 지운다."),
+        "inputSchema": {"type": "object", "required": ["parts", "format"], "properties": {
+            "parts": {"type": "array", "items": {"type": "object", "required": ["doc_id"], "properties": {
+                "doc_id": {"type": "string"},
+                "pages": {"type": "string", "description": "쪽 범위(예: 3 또는 1-2,5) — PDF 원본은 원문 쪽 번호, PPT 원본은 슬라이드 번호"},
+                "sheets": {"type": "array", "items": {"type": "string"}, "description": "엑셀 시트 이름(빼면 전체)"}}}},
+            "format": {"type": "string", "enum": ["pdf", "docx", "pptx", "xlsx"]},
+            "filename": {"type": "string", "description": "만들 파일 이름(확장자 빼고)"},
+            "keep_hours": {"type": "integer", "description": "합친 파일을 남겨 둘 시간(1~24, 기본 보관 시간). 클라우드 작업처럼 나중에 doc_files로 받을 때"}}},
     },
     {
         "name": "doc_close",
@@ -720,6 +739,8 @@ def t_build(a):
         else:
             raise ValueError(f"{kind} 원본에서는 {f}를 만들 수 없습니다 — {OUT_FMT.get(kind, kind)}로 만듭니다")
         files.append(_store_out(doc_id, f, f"{stem}.{f}", out))
+        if kind == "pdf":  # 1.8.0: doc_combine이 원문 쪽 → 결과 파일 쪽을 찾는다
+            m.setdefault("built_map", {})[f] = sel or list(range(1, (m["pages"] or 0) + 1))
     # 점검
     want = [s for s in segs if s["translate"] and s["kind"] != "header_footer"]
     missing = [s["id"] for s in want if s["id"] not in tr]
@@ -1080,6 +1101,96 @@ def _merge(doc_id, m, segs, tr, fmts, stem, lang, a):
     return _finish(doc_id, m, files, report, a)
 
 
+def t_combine(a):
+    """1.8.0: 여러 문서의 결과 파일을 한 파일로(PDF·Word·PPT·엑셀)."""
+    from tl import combine
+    fmt = str(a.get("format") or "pdf").lower()
+    plist = a.get("parts") or []
+    if isinstance(plist, str):
+        plist = json.loads(plist)
+    if not plist:
+        raise ValueError("parts에 합칠 문서를 넣으세요")
+    if len(plist) > 30:
+        raise ValueError("한 번에 30개 문서까지 합칩니다")
+    parts, total = [], 0
+    for p in plist:
+        did = str(p.get("doc_id") or "")
+        m = _meta(did, work=False)
+        kind = m.get("kind")
+        if kind == "combined":
+            kind = m.get("of", fmt)
+        if kind != "pdf" and OUT_FMT.get(kind, kind) != fmt and kind != fmt:
+            raise ValueError(f"{m.get('name')}: {kind} 원본은 {fmt}로 합칠 수 없습니다 — PDF 원본만 pdf·docx·pptx로, 그 밖에는 같은 형식끼리 합칩니다")
+        if kind == "pdf" and fmt == "xlsx":
+            raise ValueError(f"{m.get('name')}: PDF 원본은 엑셀로 만들지 않습니다 — pdf·docx·pptx로 합치세요")
+        want = None
+        if p.get("pages") and kind in ("pdf", "pptx"):
+            n = m.get("pages") or 10_000
+            want = _pages_sel(str(p["pages"]), n)
+            if not want:
+                raise ValueError(f"{m.get('name')}: pages '{p['pages']}'에 맞는 쪽이 없습니다")
+        elif p.get("pages") and kind not in ("pdf", "pptx"):
+            raise ValueError(f"{m.get('name')}: 쪽은 PDF 원본(원문 쪽)과 PPT 원본(슬라이드)에서만 고릅니다")
+        key = f"out:{did}:{fmt}"
+        data = store.get_bytes(key)
+        bmap = (m.get("built_map") or {}).get(fmt)
+        if kind == "pdf" and fmt == "pdf" and not bmap:
+            bmap = m.get("built_pages")
+        need = data is None or (kind == "pdf" and want and bmap and not set(want) <= set(bmap))
+        if need:
+            if m.get("final"):
+                have = [x["format"] for x in m.get("files") or []]
+                raise ValueError(f"{m.get('name')}: 결과만 남긴 문서(keep_hours)라 {fmt} 파일을 새로 만들 수 없습니다"
+                                 f"(남은 형식: {', '.join(have) or '없음'}" + (f", 남은 쪽: {_ranges(bmap)}" if bmap else "") +
+                                 ") — 남은 형식으로 합치거나 원본으로 doc_open부터 다시 하세요")
+            b = {"doc_id": did, "formats": [fmt]}
+            if kind == "pdf" and want:
+                b["pages"] = _ranges(want)
+            t_build(b)
+            m = _meta(did, work=False)
+            data = store.get_bytes(key)
+            bmap = (m.get("built_map") or {}).get(fmt)
+            if data is None:
+                raise ValueError(f"{m.get('name')}: {fmt} 파일을 만들지 못했습니다")
+        sel = None
+        if want:
+            if kind == "pdf":
+                pos = {op: i + 1 for i, op in enumerate(bmap or [])}
+                miss = [x for x in want if x not in pos]
+                if miss:
+                    raise ValueError(f"{m.get('name')}: 결과 파일에 없는 원문 쪽 {miss[:5]}")
+                sel = [pos[x] for x in want]
+            else:
+                sel = want
+        name = next((x["filename"] for x in m.get("files") or [] if x["format"] == fmt), m.get("name") or did)
+        parts.append({"data": data, "name": name, "pages": sel, "sheets": p.get("sheets"),
+                      "pdf_pages": kind == "pdf"})
+        total += len(data)
+        if total > MAX_FILE:
+            raise ValueError("합칠 파일이 너무 큽니다(60MB 초과) — 나눠서 합치세요")
+    out, rep = combine.combine(parts, fmt)
+    cid = "c" + secrets.token_hex(8)
+    stem = (a.get("filename") or "합본").strip() or "합본"
+    stem = re.sub(r"\.(pdf|docx|pptx|xlsx)$", "", stem, flags=re.I)
+    row = _store_out(cid, fmt, f"{stem}.{fmt}", out)
+    kh = a.get("keep_hours")
+    ttl = TTL
+    if kh:
+        hours = max(1, min(KEEP_MAX_H, int(kh)))
+        if store.db_bytes() > KEEP_SOFT:
+            rep["keep_note"] = "보관소가 많이 차 있어 기본 시간만 남깁니다"
+        else:
+            ttl = hours * 3600
+    store.touch_bytes(f"out:{cid}:{fmt}", ttl)
+    cm = {"kind": "combined", "of": fmt, "name": f"{stem}.{fmt}", "final": True, "pages": rep.get("pages"),
+          "files": [{"format": fmt, "filename": row["filename"], "bytes": row["bytes"]}],
+          "keep_until": int(time.time()) + ttl, "from": [str(p.get("doc_id")) for p in plist]}
+    store.put_json(f"doc:{cid}:meta", cm, ttl)
+    store.incr(f"use:{_month()}:combines")
+    return {"doc_id": cid, "files": [row], "check": rep, "link_expires_min": 60,
+            "kept_until_kst": time.strftime("%Y-%m-%d %H:%M", time.gmtime(cm["keep_until"] + 9 * 3600))}
+
+
 def t_files(a):
     doc_id = a["doc_id"]
     m = _meta(doc_id, work=False)
@@ -1140,7 +1251,7 @@ def t_close(a):
 
 
 HANDLERS = {"doc_upload": t_upload, "doc_open": t_open, "doc_segments": t_segments, "doc_put": t_put,
-            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close, "doc_preview": t_preview, "doc_patch": t_patch, "doc_link": t_link}
+            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close, "doc_preview": t_preview, "doc_patch": t_patch, "doc_link": t_link, "doc_combine": t_combine}
 
 
 def call_tool(name: str, a: dict) -> dict:
