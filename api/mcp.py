@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.25"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.26"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -1208,7 +1208,10 @@ CTYPE = {"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-offic
          "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
          "hwpx": "application/hwp+zip", "eml": "message/rfc822", "html": "text/html; charset=utf-8",
          "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
-         "zip": "application/zip", "txt": "text/plain; charset=utf-8", "csv": "text/csv; charset=utf-8", "md": "text/markdown; charset=utf-8"}
+         "zip": "application/zip",
+         # 글 파일은 글자 집합을 적지 않는다 — 읽는 쪽(웹 읽기 서버)이 UTF-8·CP949를 가려 읽는다(한글 Excel이 만든 CSV는 CP949)
+         "txt": "text/plain", "md": "text/plain", "csv": "text/plain", "tsv": "text/plain", "log": "text/plain", "json": "text/plain", "xml": "text/plain",
+         "htm": "text/html"}
 
 
 async def _signed(scope, receive, send, method, q):
