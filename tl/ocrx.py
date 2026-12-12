@@ -438,17 +438,24 @@ def _join(texts):
     return out
 
 
-_BUL = "•◦▪‣∙●"
+_BUL = "•◦▪‣∙●⚫♦◆◇■□▸►➢➤✓✔○"
+# 1.7.24: 줄 앞 항목 표시 — 글머리 기호, 대시, 로마 숫자·숫자·영문자 번호. 인식기는 ♦를 '+'·'⚫'로 읽는다(임상 논문 흐름도)
+_MARK = re.compile(r"^(?:[" + _BUL + r"](?:\s|$)|\+\s|[-–—]\s?(?=\S)|\(\s?(?:[ivxIVX]{1,4}|\d{1,2}|[a-z])\s?\)\s?|(?:[ivxIVX]{1,4}|\d{1,2}|[a-z])[.)]\s)")
+_OPEN_END = re.compile(r"(?:[,;:/&+-]|\b(?:and|or|of|the|with|to|for|in|on|at|by|from|as|a|an))\s*$", re.I)  # 줄이 이어지는 끝('functional and')
+_GLYPH = re.compile(r"^(?:[" + _BUL + r"]|\+)\s*")
 
 
 def _fig_list(it):
-    """1.6.5: 도형 안 글이 글머리 목록이면 항목마다 줄을 나눈 글(앞에 '• ')을, 아니면 None.
-    인식기는 글머리(•)를 따로 떨어진 작은 글로 주는데, 위아래 순서로만 늘어놓으면 '(n = 83) •'처럼 항목 뒤에 붙거나 빠졌다
+    """도형 안 글이 목록이면 항목마다 줄을 나눈 글을, 아니면 None.
+    1.6.5: 인식기는 글머리(•)를 따로 떨어진 작은 글로 주는데, 위아래 순서로만 늘어놓으면 '(n = 83) •'처럼 항목 뒤에 붙거나 빠졌다
     (2026-12-09 임상 논문 흐름도 '제외' 상자). 글머리 높이를 줄에 맞춰 붙이고, 글머리가 빠진 줄도 같은 들여쓰기면 항목으로 본다.
-    소문자로 시작하는 줄은 앞 항목이 이어진 것('Completed information' / 'session (n = 207)')."""
+    1.7.24: 대시('-recruitment rate')·로마 숫자('(i) Age …')·숫자 번호 줄과 '+'·'⚫'로 읽힌 글머리도 항목으로 보아 줄을 지킨다 —
+    한 문단으로 이어져 번역문의 선정 기준 (i)~(v)·결과변수 목록이 뭉쳤다(2026-12-12 임상 논문 그림 1). 항목 표시가 없는 제목 줄
+    ('Inclusion Criteria', 'Analysed at 1 year …')은 제 줄에 두되 글머리를 붙이지 않는다.
+    소문자로 시작하는 표시 없는 줄은 앞 항목이 이어진 것('Completed information' / 'session (n = 207)')."""
     bul = [x for x in it if x["l"]["text"].strip() and all(ch in _BUL + " " for ch in x["l"]["text"].strip())]
     rest = [x for x in it if x not in bul]
-    if not rest or not (bul or any(x["l"]["text"].strip()[:1] in _BUL for x in rest)):
+    if not rest:
         return None
     hs = sorted(x["box"][3] - x["box"][1] for x in rest)
     h = hs[len(hs) // 2] or 1
@@ -459,21 +466,34 @@ def _fig_list(it):
             rows[-1]["it"].append(x)
         else:
             rows.append({"cy": cy, "it": [x]})
+    if len(rows) < 2:
+        return None
     for r in rows:
         r["it"].sort(key=lambda x: x["box"][0])
         r["x0"] = r["it"][0]["box"][0]
-        r["t"] = " ".join(x["l"]["text"].strip() for x in r["it"])
-        r["b"] = r["t"][:1] in _BUL or any(abs((b["box"][1] + b["box"][3]) / 2 - r["cy"]) < 0.6 * h and b["box"][2] <= r["x0"] + 0.3 * h for b in bul)
-        r["t"] = r["t"].lstrip(_BUL + " ")
-    col = [r["x0"] for r in rows if r["b"]]
-    if not col:
+        t = " ".join(x["l"]["text"].strip() for x in r["it"])
+        r["sep"] = any(abs((b["box"][1] + b["box"][3]) / 2 - r["cy"]) < 0.6 * h and b["box"][2] <= r["x0"] + 0.3 * h for b in bul)
+        r["glyph"] = bool(_GLYPH.match(t)) and not t.startswith("+") or (t.startswith("+ ") and len(t) > 3)
+        r["mark"] = bool(_MARK.match(t))
+        r["t"] = _GLYPH.sub("", t) if r["glyph"] else t
+    if not bul and sum(1 for r in rows if r["mark"]) < 2 and not any(r["glyph"] for r in rows):
         return None
-    col = sorted(col)[len(col) // 2]
-    out = []
+    # 글머리를 따로 받은 줄의 글 시작 위치 — 글머리를 놓친 같은 들여쓰기 줄도 항목으로(1.6.5). 글머리가 줄 글에 붙어 온 줄은 그 위치가
+    # 글머리 자리라 제목 줄과 같으므로 기준에 넣지 않는다
+    col = [r["x0"] for r in rows if r["sep"]]
+    col = sorted(col)[len(col) // 2] if col else None
+    out, mx, prev = [], None, None  # mx: 바로 앞 항목 줄의 왼쪽 끝 — 그보다 들여 시작하고 줄 사이가 붙은 표시 없는 줄은 앞 항목이 줄을 넘긴 것('QoL scores'). 한 줄 띄운 줄은 글머리를 못 읽은 새 항목('Continue on …')
     for r in rows:
-        if not r["b"] and out and r["t"][:1].islower():
+        bullet = r["sep"] or r["glyph"] or (col is not None and not r["mark"] and abs(r["x0"] - col) < 0.6 * h and not r["t"][:1].islower())
+        gap = min(x["box"][1] for x in r["it"]) - prev if prev is not None else None
+        prev = max(x["box"][3] for x in r["it"])
+        if not bullet and not r["mark"] and out and (r["t"][:1].islower()
+                                                     or (gap is not None and gap < 0.8 * h
+                                                         and ((mx is not None and r["x0"] > mx + 0.25 * h) or _OPEN_END.search(out[-1])))):
             out[-1] += " " + r["t"]
-        elif r["b"] or abs(r["x0"] - col) < 0.6 * h:
+            continue
+        mx = r["x0"] if (bullet or r["mark"]) else None
+        if bullet:
             out.append("• " + r["t"])
         else:
             out.append(r["t"])
@@ -895,7 +915,7 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
                 room = (ub[0], ya, ub[2] + 0.8 * right, yb)
             room = (max(0, room[0]), max(0, room[1]), min(W, room[2]), min(H, room[3]))
         lst = _fig_list(it) if c else None
-        if lst:
+        if lst and align != "center":  # 1.7.24: 가운데 맞춘 목록(선정 기준 상자)은 가운데 그대로
             align = "left"
         text = (lst or _join(x["l"]["text"] for x in it)).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         conf = round(statistics.mean(x["l"].get("conf") or 0 for x in it))
