@@ -7,7 +7,7 @@
 - 전송: Streamable HTTP의 JSON 응답(POST /api/mcp). 무상태.
 - 게이트: ?k=<게이트키>. MCP_GATE_KEYS(쉼표 구분), MCP_GATE_MODE=enforce|observe.
 - 파일 올리기·받기: 서명한 주소(게이트키 없이, 만료 시각까지)로 PUT·GET.
-- 보관: Upstash Redis(키 접두어 tl:), 기본 3시간 뒤 자동 삭제, doc_close로 즉시 삭제.
+- 보관: Upstash Redis(키 접두어 tl:), 기본 6시간 뒤 자동 삭제, doc_close로 즉시 삭제.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.26"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.27"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -76,7 +76,7 @@ TOOLS = [
         "name": "doc_open",
         "description": (
             "문서를 열어 번역할 글 덩어리를 꺼내 둔다. 파일은 upload_id(doc_upload로 올린 것)·source_url(공개 주소)·content_base64(작은 파일, 약 3MB까지) 중 하나로 준다. "
-            "결과: doc_id, 형식, 쪽 수, 덩어리 수·글자 수(번역할 것만), 종류별 개수, 글자 정보가 없는 쪽(scanned_pages), 표·그림·수식이 있어 보이는 쪽(pages_with — PDF, 추정).  문서는 3시간 동안 보관되고(쓸 때마다 연장) 그 뒤 자동 삭제된다. "
+            "결과: doc_id, 형식, 쪽 수, 덩어리 수·글자 수(번역할 것만), 종류별 개수, 글자 정보가 없는 쪽(scanned_pages), 표·그림·수식이 있어 보이는 쪽(pages_with — PDF, 추정).  문서는 6시간 동안 보관되고(쓸 때마다 연장) 그 뒤 자동 삭제된다. "
             "같은 upload_id로 다시 부르면 그 파일로 앞서 연 문서(넣어 둔 번역문 포함)를 그대로 돌려준다(reopened) — 끊긴 번역을 이어 할 때."),
         "inputSchema": {"type": "object", "properties": {
             "filename": {"type": "string"},
@@ -178,14 +178,14 @@ TOOLS = [
             "올려 둔 파일(doc_upload로 올린 파일, 업무 에이전트 첨부)의 원본을 읽을 주소를 준다 — 번역이 아니라 내용을 읽고 확인할 때 쓴다. "
             "이 주소를 웹 읽기 도구 fetch_page(url)에 넣으면 본문·표를 글로 받고(PDF·한글·워드·엑셀·파워포인트·압축 묶음, 스캔 PDF는 글자 인식), "
             "PDF는 fetch_page(url, pdf_pages=[쪽])로 쪽 그림을, 사진·그림 파일은 그림을 그대로 받는다. 주소는 게이트키 없이 열리므로 답변·문서에 적지 않는다. "
-            "올린 파일은 올린 때부터 보관 시간(기본 3시간)이 지나면 자동으로 지워지고 주소도 함께 끝난다."),
+            "올린 파일은 올린 때부터 보관 시간(기본 6시간)이 지나면 자동으로 지워지고 주소도 함께 끝난다."),
         "inputSchema": {"type": "object", "required": ["upload_id"], "properties": {
             "upload_id": {"type": "string"},
             "filename": {"type": "string", "description": "파일 이름(확장자 포함 — 빼면 올릴 때 이름)"}}},
     },
     {
         "name": "doc_close",
-        "description": "문서와 번역문·결과 파일을 보관소에서 바로 지운다(기본은 3시간 뒤 자동 삭제).",
+        "description": "문서와 번역문·결과 파일을 보관소에서 바로 지운다(기본은 6시간 뒤 자동 삭제).",
         "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {"doc_id": {"type": "string"}}},
     },
 ]
@@ -220,7 +220,7 @@ def unsign(tok: str, sig: str):
 def _meta(doc_id, work=True):
     m = store.get_json(f"doc:{doc_id}:meta")
     if not m:
-        raise ValueError("문서를 찾지 못했습니다 — 만료(3시간)됐거나 doc_id가 틀립니다. doc_open부터 다시 하세요")
+        raise ValueError(f"문서를 찾지 못했습니다 — 만료({max(1, TTL // 3600)}시간)됐거나 doc_id가 틀립니다. doc_open부터 다시 하세요")
     if work and m.get("final"):
         raise ValueError("결과 파일만 남긴 문서입니다(keep_hours) — 고치려면 원본으로 doc_open부터 다시 하세요. 파일은 doc_files로 받습니다")
     return m

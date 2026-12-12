@@ -13,7 +13,7 @@ import urllib.request
 
 URL = os.environ.get("KV_REST_API_URL", "").rstrip("/")
 TOKEN = os.environ.get("KV_REST_API_TOKEN", "")
-TTL = int(os.environ.get("TL_TTL_SEC", "3600"))
+TTL = int(os.environ.get("TL_TTL_SEC", "21600"))  # 기본 6시간(2026-12-12 사용자 결정 — 후속 질문까지 같은 첨부를 다시 쓰게)
 CHUNK = 900_000
 PREFIX = "tl:"
 
