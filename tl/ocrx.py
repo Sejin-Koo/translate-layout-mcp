@@ -618,8 +618,19 @@ def _box_merge(a, L, groups, W, H) -> None:
             gs = [g for g in groups if any(id(i) in ids for i in g["items"])]
             if any(any(id(i) not in ids for i in g["items"]) for g in gs):
                 continue  # 칸 밖 줄과 묶인 덩어리는 건드리지 않는다
-            t = max(2, int(round(0.004 * max(W, H))))
-            ix0, iy0, ix1, iy1 = x0 + t, y0 + t, x1 - t, y1 - t
+            def _edge(xs, ys):  # 가장자리에서 안쪽으로 테두리 두께만큼(진한 화소가 끝나는 곳까지, 최대 12화소)
+                k = 0
+                for xx, yy in zip(xs, ys):
+                    if 0 <= yy < H and 0 <= xx < W and dark[yy, xx]:
+                        k += 1
+                    else:
+                        break
+                return k + 1
+            mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+            ix0 = x0 + _edge(range(x0, x0 + 12), [my] * 12)
+            ix1 = x1 - _edge(range(x1 - 1, x1 - 13, -1), [my] * 12)
+            iy0 = y0 + _edge([mx] * 12, range(y0, y0 + 12))
+            iy1 = y1 - _edge([mx] * 12, range(y1 - 1, y1 - 13, -1))
             if ix1 - ix0 < 4 or iy1 - iy0 < 3:
                 continue
             sub = dark[iy0:iy1, ix0:ix1].copy()
