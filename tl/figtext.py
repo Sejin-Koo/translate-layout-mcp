@@ -368,9 +368,9 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
     m &= ~(k2[oy:oy + m.shape[0], ox:ox + m.shape[1]] & ~(strong & core))
     # 1.6.7: 글 상자 안의 아주 옅은 글자 테두리(바탕과 채널 합 10~20 차이)도 지운다 — 남으면 번역문 옆에 영문 윤곽이 비쳐 보였다
     t2 = np.zeros(m.shape, bool)
-    e = 0.15 * h
+    e = 0.3 * h  # 1.7.24: 0.15→0.3, 옅은 테두리 기준 10→4 — 줄 바탕 중앙값으로 채우므로 바탕 화소를 더 지워도 티가 안 난다
     t2[max(0, int(y0 - bx[1] - e)):max(0, int(np.ceil(y1 - bx[1] + e))), max(0, int(x0 - bx[0] - e)):max(0, int(np.ceil(x1 - bx[0] + e)))] = True
-    m |= t2 & (dist > 10) & ~k2[oy:oy + m.shape[0], ox:ox + m.shape[1]]  # 긴 선(밑줄·표 선)은 남긴다
+    m |= t2 & (dist > 4) & ~k2[oy:oy + m.shape[0], ox:ox + m.shape[1]]  # 긴 선(밑줄·표 선)은 남긴다
     # 1.6.7: 글 상자 밖에서 들어온 도형·기호는 지우지 않는다 — 넓힌 상자(bx) 바깥에서 이어져 들어오는 진한 화소 덩어리(둥근 테두리,
     # 글머리 막대, 이웃 글자)는 글 상자(box) 바깥쪽 부분을 남긴다. 둥근 이름표 테두리는 곧은 선이 아니고 사진 스캔에서는 기울어
     # 위 '긴 선' 판정에 걸리지 않아 위아래 테두리가 지워졌다(2026-12-10 센서 카탈로그 '특징'·'사양' 제목).
@@ -429,7 +429,19 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
     ring[oy:oy + m.shape[0], ox:ox + m.shape[1]] = False
     ring &= np.abs(exa - bg).sum(axis=-1) <= 15
     fill = np.median(exa[ring], axis=0) if ring.sum() >= 20 else bg
-    blk[m] = np.round(fill).astype(np.uint8)
+    # 1.7.24: 줄(화소 행)마다 그 행의 바탕 화소 중앙값으로 채운다 — 한 색(둘레 중앙값)으로 칠하면 바탕이 조금만 달라도(표의 줄무늬 행:
+    # 흰 행과 옅은 파랑 행이 둘레에 함께 잡힘) 지운 글자 모양이 옅게 남아 영어가 비쳐 보였다(2026-12-12 임상 논문 그림 2 표 행 이름)
+    M = np.zeros(exa.shape[:2], bool)
+    M[oy:oy + m.shape[0], ox:ox + m.shape[1]] = m
+    valid = ~M & (np.abs(exa - bg).sum(axis=-1) <= 45)  # 줄무늬 행(옅은 파랑)도 바탕으로 — 글자·선(더 진함)은 빼고
+    out = np.empty(exa.shape, float)
+    out[:] = fill
+    xa_, xb_ = ox, ox + m.shape[1]  # 지우는 상자(둘레 포함) 폭 안의 바탕만 — 넓히면 작은 색 상자 밖 흰 바탕이 섞인다
+    for r in np.flatnonzero(M.any(axis=1)):
+        v = exa[r, xa_:xb_][valid[r, xa_:xb_]]
+        if len(v) >= 8:
+            out[r] = np.median(v, axis=0)
+    blk[m] = np.round(out[oy:oy + m.shape[0], ox:ox + m.shape[1]][m]).astype(np.uint8)
     return True
 
 

@@ -1,5 +1,14 @@
 """1.7.18: 그림 속 네모 칸 찾기(doc_preview가 칸마다 번호와 pt 좌표를 주어 덧쓰기 자리를 정확히 고르게)."""
 import numpy as np
+def _run(m) -> int:
+    """참인 칸이 가장 길게 이어진 길이."""
+    best = cur = 0
+    for v in m:
+        cur = cur + 1 if v else 0
+        best = max(best, cur)
+    return best
+
+
 def find_rects(gray, minw=20, minh=8, dark=170):
     """회색조 배열에서 테두리 상자(네모 칸) 찾기 — 위아래 가로선과 좌우 세로선이 모두 있는 것."""
     H, W = gray.shape
@@ -32,9 +41,12 @@ def find_rects(gray, minw=20, minh=8, dark=170):
                 continue
             y0, y1 = t[3] + 1, bt[0]
             x0, x1 = min(t[1], bt[1]), max(t[2], bt[2]) - 1
-            l = d[y0:y1, max(0, x0):x0 + 3].any(axis=1).mean()
-            r = d[y0:y1, x1 - 2:x1 + 1].any(axis=1).mean()
-            if l > 0.85 and r > 0.85:
+            lc = d[y0:y1, max(0, x0):x0 + 3].any(axis=1)
+            rc = d[y0:y1, x1 - 2:x1 + 1].any(axis=1)
+            # 1.7.24: 옆변이 중간에 길게 끊기면(위 상자 아랫변 ~ 아래 상자 아랫변처럼 두 상자 사이 틈을 낀 것) 상자가 아니다 —
+            # 85%만 차면 통과해 두 상자 사이 화살표까지 칸 안으로 잡혀 지워졌다(2026-12-12 임상 논문 그림 1 '분석' 옆 화살표)
+            gap = max(3, int(0.06 * h))
+            if lc.mean() > 0.85 and rc.mean() > 0.85 and _run(~lc) <= gap and _run(~rc) <= gap:
                 out.append((x0, t[0], x1 + 1, bt[3] + 1))
                 break
     # 큰 상자 안에 작은 상자가 있으면 둘 다 둔다(노드 vs 그림 틀); 거의 같은 것은 하나로
