@@ -1689,10 +1689,50 @@ def fit_ocr(doc, pl: dict, arch) -> None:
         kept = {r["seg"]["id"] for r in rs if r.get("same") and id(r) not in drop}
         rows[:] = [r for r in rows if id(r) not in drop and not (r.get("hidden") and r["seg"]["id"] in kept)]
         rs = [r for r in rs if id(r) not in drop]
+        _row_sizes(doc[pno], rs, put)
         for r in rs:
             if r["seg"]["ocr"].get("valign") == "middle" and r["spare"] > 0.5:
                 rm = pymupdf.Rect(r["room"])
                 r["room"] = pymupdf.Rect(rm.x0, rm.y0 + r["spare"] / 2, rm.x1, rm.y1)
+
+
+def _row_sizes(page, rs, put) -> None:
+    """1.8.0: 그림 속 글을 같은 줄 이웃 글(눈금 이름·범례처럼 나란한 글)보다 크게 쓰지 않는다. 인식 상자 높이로 크기를 잡아
+    '2022年' 같은 글이 옆 눈금('2024년')보다 크게 들어가 서로 맞닿았다(2026-12-12 중국어 논문 그림 1). 이웃은 같은 그림의
+    다른 인식 글과 쪽에 글자로 있는 글. 줄이기만 하고 키우지는 않는다."""
+    figs = [r for r in rs if r["seg"]["kind"] == "figure_text" and not r["seg"].get("rot", 0) and r.get("changed")]
+    if not figs:
+        return
+    try:
+        spans = [(pymupdf.Rect(sp["bbox"]), sp["size"]) for b in page.get_text("dict")["blocks"] for ln in b.get("lines", [])
+                 if not ln.get("dir") or abs(ln["dir"][1]) < 0.1 for sp in ln["spans"] if sp["text"].strip()]
+    except Exception:
+        spans = []
+
+    def final(r):
+        return r["seg"]["size"] * (r.get("scale") or 1.0)
+    cand = [(pymupdf.Rect(r["seg"]["bbox"]), final, r) for r in rs if not r["seg"].get("rot", 0)]
+    for r in figs:
+        bb = pymupdf.Rect(r["seg"]["bbox"])
+        sz = final(r)
+        cy = (bb.y0 + bb.y1) / 2
+        near = []
+        for ob, f, o in cand:
+            if o is r:
+                continue
+            if abs((ob.y0 + ob.y1) / 2 - cy) < 0.35 * sz and max(ob.x0 - bb.x1, bb.x0 - ob.x1) < 8 * sz:
+                near.append(f(o))
+        for ob, ssz in spans:
+            if abs(ob & bb) > 0.3 * max(1.0, abs(ob)):  # 같은 자리 글(인식 글 아래 숨은 글자 층)은 이웃이 아니다
+                continue
+            if abs((ob.y0 + ob.y1) / 2 - cy) < 0.35 * sz and max(ob.x0 - bb.x1, bb.x0 - ob.x1) < 8 * sz:
+                near.append(ssz)
+        if not near:
+            continue
+        med = sorted(near)[len(near) // 2]
+        if sz > 1.12 * med:
+            r["css"], (r["spare"], sc) = put(r, med)
+            r["scale"] = med / r["seg"]["size"] * sc
 
 
 def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
