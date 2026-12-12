@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.8.7"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.8.8"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -385,6 +385,8 @@ def t_open(a):
                 raise ValueError(f"이 파일로 연 문서({prev['doc_id']})는 결과 파일만 남아 있습니다 — 다시 번역하려면 원본을 새로 올리세요")
             raise ValueError("올린 내용이 없습니다 — put_url로 PUT 했는지 확인하세요(같은 파일로 연 문서가 만료됐으면 원본을 다시 올리세요)")
         data = b"".join(chunks)
+        # 1.8.8: 먼저 받은 doc_link 주소(조각별 getup)가 doc_open 뒤에도 읽히도록 조각 크기를 남긴다
+        store.put_json(f"up:{uid}:sizes", [len(c) for c in chunks])
         for i in range(len(chunks)):
             store.del_bytes(f"up:{uid}:p{i}")
     elif a.get("source_url"):
@@ -1236,6 +1238,19 @@ def t_link(a):
                     + ("(조각이 여럿인 파일은 fetch_page가 &part=1… 을 알아서 이어 받는다)" if n > 1 else "")}
 
 
+def _upload_part_from_doc(uid: str, p: int):
+    """doc_open이 가져간 올린 파일의 p번째 조각 — 원본이 바뀌지 않았을 때(그림→PDF 변환이 아닐 때)만."""
+    prev = store.get_json(f"up:{uid}:doc") or {}
+    sizes = store.get_json(f"up:{uid}:sizes")
+    if not prev.get("doc_id") or not isinstance(sizes, list) or not (0 <= p < len(sizes)):
+        return None
+    src = store.get_bytes(f"src:{prev['doc_id']}")
+    if src is None or len(src) != sum(sizes):
+        return None
+    start = sum(sizes[:p])
+    return src[start:start + sizes[p]]
+
+
 def t_close(a):
     doc_id = a["doc_id"]
     m = store.get_json(f"doc:{doc_id}:meta") or {}
@@ -1351,6 +1366,8 @@ async def _signed(scope, receive, send, method, q):
             p = 0
         if body["m"] == "getup":
             chunk = store.get_bytes(f"up:{body['u']}:p{p}") if 0 <= p < 64 else None
+            if chunk is None:  # 1.8.8: doc_link 뒤에 doc_open이 조각을 가져갔으면 그 문서의 원본에서 같은 조각을 준다
+                chunk = _upload_part_from_doc(body["u"], p)
             if chunk is None:
                 await _send(send, 404, {"error": "올린 파일이 지워졌습니다(보관 시간이 지났거나 번역 문서로 열림) — doc_link를 다시 부르거나 파일을 다시 올리세요"})
                 return
