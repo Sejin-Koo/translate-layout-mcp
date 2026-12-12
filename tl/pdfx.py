@@ -1712,6 +1712,7 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
             if i.get("xref") and t[0] > 0 and t[3] > 0 and abs(t[1]) < 1e-6 and abs(t[2]) < 1e-6:
                 imgs.append(i)
         for s in ss:
+            vt = s.get("rot", 0) % 180 == 90
             lines = [pymupdf.Rect(b) for b in s["ocr"]["lines"]]
             u = pymupdf.Rect(lines[0])
             for b in lines[1:]:
@@ -1733,7 +1734,7 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
             # 1.6.7: 같은 그림에 걸친 다른 덩어리의 줄 상자(배열 좌표) — 지울 때 이웃 글자를 도형으로 착각해 남기지 않게
             allb = [((r.x0 - bb.x0) * kx, (r.y0 - bb.y0) * ky, (r.x1 - bb.x0) * kx, (r.y1 - bb.y0) * ky)
                     for o in ss for r in (pymupdf.Rect(q) for q in o["ocr"]["lines"]) if (r & bb).get_area() > 0]
-            for b in lines:
+            for b in ([] if s["ocr"].get("engine") == "patch" else lines):  # 1.7.18 덧쓰기는 칸 안쪽 전체만 지운다(둘레를 넓혀 테두리를 지우지 않게)
                 box = ((b.x0 - bb.x0) * kx, (b.y0 - bb.y0) * ky, (b.x1 - bb.x0) * kx, (b.y1 - bb.y0) * ky)
                 # 둘레 폭은 글자 높이 기준 — 세로로 돌린 줄은 상자 높이가 줄 길이라 짧은 변을 쓴다(1.4.0: 머리칸 짙은 바탕이 흰색으로 지워지던 문제)
                 vt = s.get("rot", 0) % 180 == 90

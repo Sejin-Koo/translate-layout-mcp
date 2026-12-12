@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.17"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.18"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -149,6 +149,22 @@ TOOLS = [
             "view": {"type": "string", "enum": ["both", "translated", "original"], "description": "both(기본): 왼쪽 원문·오른쪽 번역본"},
             "focus": {"type": "string", "enum": ["page", "figures"], "description": "page(기본): 쪽 전체, figures: 그림 부분만 크게"},
             "bbox": {"type": "array", "items": {"type": "number"}, "description": "확대할 부분 [x0,y0,x1,y1](pt)"}}},
+    },
+    {
+        "name": "doc_patch",
+        "description": (
+            "PDF에서 덩어리로 오지 않은 글(글자 인식이 놓친 그림 속 원문, 잘못 남은 조각)을 그 자리에 덧쓴다 — bbox(pt, 원문 쪽 좌표) 안을 "
+            "바탕색으로 지우고 text를 쓴다(그림 안이면 그림 화소를 지움). doc_preview로 남은 원문 글을 찾은 뒤, 그 글이 든 칸(도형) 안쪽 좌표를 준다 — "
+            "칸 테두리까지 넣으면 테두리도 지워진다. 덧쓴 것은 덩어리 id(p쪽-aN)가 생기고, 같은 id를 remove에 주면 뺀다. 다음 doc_build부터 들어간다."),
+        "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {
+            "doc_id": {"type": "string"},
+            "items": {"type": "array", "items": {"type": "object", "required": ["page", "bbox", "text"], "properties": {
+                "page": {"type": "integer"}, "bbox": {"type": "array", "items": {"type": "number"}},
+                "text": {"type": "string", "description": "넣을 번역문"}, "source": {"type": "string", "description": "그 자리의 원문(기록용)"},
+                "size": {"type": "number", "description": "글자 크기 pt(기본: 칸 높이에 맞춤)"},
+                "align": {"type": "string", "enum": ["left", "center", "right"]},
+                "color": {"type": "string", "description": "#rrggbb(기본 검정)"}, "bg": {"type": "string", "description": "#rrggbb(기본: 칸 둘레에서 잼)"}}}},
+            "remove": {"type": "array", "items": {"type": "string"}}}},
     },
     {
         "name": "doc_files",
@@ -728,6 +744,79 @@ def t_build(a):
     return _finish(doc_id, m, files, report, a)
 
 
+def _ring_bg(page, r) -> str:
+    """칸 둘레 안쪽 띠에서 가장 흔한 색(덧쓰기 바탕)."""
+    try:
+        pix = page.get_pixmap(dpi=96, clip=r, alpha=False)
+        w, h, n, b = pix.width, pix.height, pix.n, pix.samples
+        cnt = {}
+        for y in range(h):
+            for x in range(w):
+                if 1 < x < w - 2 and 1 < y < h - 2:
+                    continue
+                i = (y * w + x) * n
+                c = tuple(v // 8 * 8 for v in b[i:i + 3])
+                cnt[c] = cnt.get(c, 0) + 1
+        c = max(cnt, key=cnt.get)
+        return "#%02x%02x%02x" % c
+    except Exception:  # noqa: BLE001
+        return "#ffffff"
+
+
+def t_patch(a):
+    """1.7.18: 덩어리 없는 글 덧쓰기 — 글자 인식이 놓친 그림 속 원문은 덩어리가 없어 번역문을 넣을 길이 없었다. 계정은 쪽 그림을 보고 손으로
+    지우고 다시 그렸고, 에이전트는 남겨 둔 채 냈다(2026-12-11 시험 36). doc_preview로 보고 이 도구로 칸마다 덧쓴다."""
+    import pymupdf
+    doc_id = a["doc_id"]
+    m = _meta(doc_id)
+    if m.get("kind") != "pdf":
+        raise ValueError("doc_patch는 PDF 원본만")
+    segs = _segs(doc_id)
+    rm = {str(x) for x in (a.get("remove") or [])}
+    if rm:
+        segs = [x for x in segs if not (x.get("patch") and x["id"] in rm)]
+        store.hdel(f"tr:{doc_id}", *rm)
+    items = a.get("items") or []
+    if isinstance(items, str):
+        items = json.loads(items)
+    src = store.get_bytes(f"src:{doc_id}")
+    d0 = pymupdf.open(stream=src, filetype="pdf")
+    used = {x["id"] for x in segs}
+    added, tr, bad = [], {}, []
+    for it in items:
+        try:
+            pg = int(it["page"])
+            r = pymupdf.Rect([float(v) for v in it["bbox"]][:4])
+            if not 1 <= pg <= len(d0) or r.is_empty or r.width < 2 or r.height < 2:
+                raise ValueError
+        except Exception:  # noqa: BLE001
+            bad.append(it)
+            continue
+        r &= d0[pg - 1].rect
+        k = 1
+        while f"p{pg}-a{k}" in used:
+            k += 1
+        sid = f"p{pg}-a{k}"
+        used.add(sid)
+        txt = str(it.get("text") or "")
+        size = float(it.get("size") or max(4.0, min(10.0, r.height * 0.55)))
+        bg = it.get("bg") or _ring_bg(d0[pg - 1], r)
+        segs.append({"id": sid, "page": pg, "kind": "figure_text", "rot": 0, "translate": True, "patch": True,
+                     "bbox": [round(v, 2) for v in r], "size": round(size, 1), "color": it.get("color") or "#000000",
+                     "bold": False, "italic": False, "lh": None, "align": it.get("align") or "center", "colors": {},
+                     "text": str(it.get("source") or "(덧쓰기)"), "chars": len(txt),
+                     "ocr": {"bg": bg, "conf": 100, "engine": "patch", "lines": [[round(v, 2) for v in r]],
+                             "room": [round(v, 2) for v in r], "box": True, "valign": "middle"}})
+        tr[sid] = txt
+        added.append({"id": sid, "page": pg, "bbox": [round(v, 1) for v in r], "bg": bg})
+    m["seg_n"] = store.put_bytes(f"seg:{doc_id}", json.dumps(segs, ensure_ascii=False).encode())
+    if tr:
+        store.hset(f"tr:{doc_id}", tr)
+    _touch(doc_id, m)
+    return {"added": added, "removed": sorted(rm), "bad_items": bad[:5],
+            "next": "doc_build로 다시 만든 뒤 doc_preview로 확인"}
+
+
 PREVIEW_W = 1400  # 한 장 그림의 가로 화소 상한(쪽 전체 나란히 보기 — 원문·번역 각 700화소 안팎)
 
 
@@ -778,21 +867,54 @@ def t_preview(a):
         clips = clips[:4]
     else:
         clips = [base]
-    content, notes = [], []
+    content, notes, boxes = [], [], []
+    if a.get("focus") == "figures" or a.get("bbox"):
+        # 1.7.18: 칸(네모 테두리)마다 번호·좌표와 그 칸에 든 덩어리 — 덩어리 없는 칸은 글자 인식이 놓친 글이므로 doc_patch 자리
+        import numpy as np
+        from tl import rects as _rects
+        segs = [x for x in (_segs(doc_id) if store.get_bytes(f"seg:{doc_id}") else []) if x.get("page") == pg]
+        trm = store.hgetall(f"tr:{doc_id}") if not m.get("final") else {}
+        for c in clips:
+            z = 3.0
+            pix = docs[0][1].get_pixmap(matrix=pymupdf.Matrix(z, z), clip=c & base, alpha=False)
+            arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].mean(axis=2)
+            for r in sorted(_rects.find_rects(arr), key=lambda q: (round(q[1] / (6 * z)), q[0])):
+                b = pymupdf.Rect(c.x0 + r[0] / z, c.y0 + r[1] / z, c.x0 + r[2] / z, c.y0 + r[3] / z)
+                if b.width > 0.8 * c.width and b.height > 0.8 * c.height:
+                    continue  # 그림 틀
+                inner = b + (1, 1, -1, -1)
+                ins = [x for x in segs if pymupdf.Rect(x["bbox"]).intersects(inner)
+                       and inner.contains(pymupdf.Point((x["bbox"][0] + x["bbox"][2]) / 2, (x["bbox"][1] + x["bbox"][3]) / 2))]
+                boxes.append({"no": len(boxes) + 1, "bbox": [round(v, 1) for v in inner],
+                              "segments": [{"id": x["id"], "text": plain(x["text"])[:40],
+                                            "translated": (plain(trm[x["id"]])[:40] if x["id"] in trm else None)} for x in ins][:4]})
+                if len(boxes) >= 80:
+                    break
+        if boxes and len(docs) == 2:  # 번역 쪽 그림에 칸 번호를 빨갛게(미리보기 그림에만)
+            tp = docs[1][1]
+            for bx in boxes:
+                try:
+                    tp.insert_text((bx["bbox"][0] - 0.5, bx["bbox"][1] - 1.6), str(bx["no"]), fontsize=3.6, color=(0.85, 0, 0), overlay=True)
+                except Exception:  # noqa: BLE001
+                    pass
     for c in clips:
         c = c & base
-        per = PREVIEW_W / len(docs)
+        stack = len(docs) == 2 and c.width > 1.3 * c.height  # 가로로 긴 그림은 위(원문)·아래(번역)로 — 나란히 두면 작은 글자가 안 보인다
+        per = PREVIEW_W / (1 if stack else len(docs))
         zoom = min(per / max(c.width, 1), 3.0)
         if c == base:
             zoom = min(zoom, 1.4)
         ims = [d.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=c, alpha=False) for _, d in docs]
         if len(ims) == 2:
             gap = 12
-            w, h = ims[0].width + gap + ims[1].width, max(ims[0].height, ims[1].height)
+            if stack:
+                w, h = max(ims[0].width, ims[1].width), ims[0].height + gap + ims[1].height
+            else:
+                w, h = ims[0].width + gap + ims[1].width, max(ims[0].height, ims[1].height)
             canvas = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, w, h), False)
             canvas.clear_with(150)
             ims[0].set_origin(0, 0)
-            ims[1].set_origin(ims[0].width + gap, 0)
+            ims[1].set_origin(*((0, ims[0].height + gap) if stack else (ims[0].width + gap, 0)))
             canvas.copy(ims[0], ims[0].irect)
             canvas.copy(ims[1], ims[1].irect)
             pix = canvas
@@ -800,12 +922,17 @@ def t_preview(a):
             pix = ims[0]
         jpg = pix.tobytes("jpeg", jpg_quality=72)
         content.append({"type": "image", "data": base64.b64encode(jpg).decode(), "mimeType": "image/jpeg"})
-        notes.append(f"[{round(c.x0)},{round(c.y0)},{round(c.x1)},{round(c.y1)}]pt {pix.width}x{pix.height}")
+        notes.append(f"[{round(c.x0)},{round(c.y0)},{round(c.x1)},{round(c.y1)}]pt {pix.width}x{pix.height}"
+                     + (" 위 원문·아래 번역" if stack else ""))
     label = " · ".join(n for n, _ in docs)
     content.append({"type": "text", "text": json.dumps({
-        "page": pg, "view": f"{label}({'왼쪽 원문 · 오른쪽 번역' if len(docs) == 2 else label})", "images": notes,
+        "page": pg, "view": label, "images": notes,
+        "boxes": boxes or None,
+        "boxes_note": ("그림 속 네모 칸(번역 쪽 그림에 빨간 번호). segments가 빈 칸은 글자 인식이 놓친 글 — 원문 그림에서 읽어 doc_patch(page, bbox=그 칸의 bbox, text=번역문)로 넣는다. "
+                       "덩어리가 있어도 번역 쪽에 원문 조각이 남았으면 doc_patch로 칸 전체를 덧쓴다") if boxes else None,
         "look_for": "번역 쪽에 남은 원문 글자(그림 속 포함), 글 겹침·칸 넘침, 지워진 선·체크 표시·도형·축 눈금, 원문에 없는 기호",
-        "fix": "덩어리 번역문을 고치려면 doc_put(같은 id) → doc_build → 다시 doc_preview. 글자 인식이 놓친 그림 속 글은 덩어리가 없어 고칠 수 없다 — 답변에 그 쪽·그림과 남은 원문 글을 적는다"},
+        "fix": "덩어리 번역문은 doc_put(같은 id)으로 고친다. 글자 인식이 놓쳐 덩어리가 없는 그림 속 원문은 doc_patch(page, bbox=그 글이 든 칸 안쪽, text=번역문)로 덧쓴다 — 칸 안을 바탕색으로 지우고 쓴다. 고친 뒤 doc_build → 다시 doc_preview",
+        "coords": "그림의 pt 좌표: 이미지 왼쪽 위가 images의 [x0,y0], 화소→pt는 (x1-x0)/그림 폭(나란히면 반 폭)"},
         ensure_ascii=False)})
     if not m.get("final"):
         _touch(doc_id, m)
@@ -968,7 +1095,7 @@ def t_close(a):
 
 
 HANDLERS = {"doc_upload": t_upload, "doc_open": t_open, "doc_segments": t_segments, "doc_put": t_put,
-            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close, "doc_preview": t_preview}
+            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close, "doc_preview": t_preview, "doc_patch": t_patch}
 
 
 def call_tool(name: str, a: dict) -> dict:
