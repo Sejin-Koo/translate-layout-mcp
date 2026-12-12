@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.24"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.25"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -171,6 +171,17 @@ TOOLS = [
         "name": "doc_files",
         "description": "doc_build로 만든 결과 파일의 받기 주소를 새로 받는다(1시간 유효). keep_hours로 남겨 둔 문서는 그 시간 동안 언제든 받을 수 있다.",
         "inputSchema": {"type": "object", "required": ["doc_id"], "properties": {"doc_id": {"type": "string"}}},
+    },
+    {
+        "name": "doc_link",
+        "description": (
+            "올려 둔 파일(doc_upload로 올린 파일, 업무 에이전트 첨부)의 원본을 읽을 주소를 준다 — 번역이 아니라 내용을 읽고 확인할 때 쓴다. "
+            "이 주소를 웹 읽기 도구 fetch_page(url)에 넣으면 본문·표를 글로 받고(PDF·한글·워드·엑셀·파워포인트·압축 묶음, 스캔 PDF는 글자 인식), "
+            "PDF는 fetch_page(url, pdf_pages=[쪽])로 쪽 그림을, 사진·그림 파일은 그림을 그대로 받는다. 주소는 게이트키 없이 열리므로 답변·문서에 적지 않는다. "
+            "올린 파일은 올린 때부터 보관 시간(기본 3시간)이 지나면 자동으로 지워지고 주소도 함께 끝난다."),
+        "inputSchema": {"type": "object", "required": ["upload_id"], "properties": {
+            "upload_id": {"type": "string"},
+            "filename": {"type": "string", "description": "파일 이름(확장자 포함 — 빼면 올릴 때 이름)"}}},
     },
     {
         "name": "doc_close",
@@ -1086,6 +1097,34 @@ def t_files(a):
     return out
 
 
+def t_link(a):
+    """1.7.25: 올려 둔 원본을 읽을 서명 주소 — 웹 읽기 도구(fetch_page)가 글·쪽 그림으로 읽는다(업무 에이전트 클라우드 실행의 첨부 읽기)."""
+    uid = str(a.get("upload_id") or "")
+    up = store.get_json(f"up:{uid}:meta")
+    if not up:
+        raise ValueError(f"올린 파일을 찾지 못했습니다 — 보관 시간({max(1, TTL // 3600)}시간)이 지나 지워졌거나 upload_id가 틀립니다. 파일을 다시 올리세요")
+    name = (a.get("filename") or up.get("name") or "document").replace("\n", " ").strip() or "document"
+    n = 0
+    for i in range(64):
+        if store.get_json(f"up:{uid}:p{i}:n") is None:
+            break
+        n += 1
+    if n:
+        body = {"m": "getup", "u": uid, "n": name, "c": n}
+    else:  # doc_open이 이미 가져간 파일은 그 문서의 원본에서
+        prev = store.get_json(f"up:{uid}:doc") or {}
+        src = store.get_bytes(f"src:{prev.get('doc_id')}") if prev.get("doc_id") else None
+        if src is None:
+            raise ValueError("올린 내용이 없습니다 — 올리기가 끝났는지 확인하거나 파일을 다시 올리세요")
+        n = max(1, -(-len(src) // PART))
+        body = {"m": "get", "k": f"src:{prev['doc_id']}", "n": name, "c": n}
+    left = max(60, TTL - (int(time.time()) - int(up.get("t") or time.time())))
+    url = sign(body, ttl=left)
+    return {"upload_id": uid, "filename": name, "url": url, "parts": n, "expires_min": left // 60,
+            "next": "fetch_page(url)로 본문·표를 글로 읽고, PDF의 표·그림·스캔 쪽은 fetch_page(url, pdf_pages=[쪽 번호])로 쪽 그림을 받아 확인"
+                    + ("(조각이 여럿인 파일은 fetch_page가 &part=1… 을 알아서 이어 받는다)" if n > 1 else "")}
+
+
 def t_close(a):
     doc_id = a["doc_id"]
     m = store.get_json(f"doc:{doc_id}:meta") or {}
@@ -1101,7 +1140,7 @@ def t_close(a):
 
 
 HANDLERS = {"doc_upload": t_upload, "doc_open": t_open, "doc_segments": t_segments, "doc_put": t_put,
-            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close, "doc_preview": t_preview, "doc_patch": t_patch}
+            "doc_build": t_build, "doc_files": t_files, "doc_close": t_close, "doc_preview": t_preview, "doc_patch": t_patch, "doc_link": t_link}
 
 
 def call_tool(name: str, a: dict) -> dict:
@@ -1167,7 +1206,9 @@ async def _send(send, status, payload=None, headers=None):
 CTYPE = {"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
          "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
          "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-         "hwpx": "application/hwp+zip", "eml": "message/rfc822", "html": "text/html; charset=utf-8"}
+         "hwpx": "application/hwp+zip", "eml": "message/rfc822", "html": "text/html; charset=utf-8",
+         "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
+         "zip": "application/zip", "txt": "text/plain; charset=utf-8", "csv": "text/csv; charset=utf-8", "md": "text/markdown; charset=utf-8"}
 
 
 async def _signed(scope, receive, send, method, q):
@@ -1188,18 +1229,30 @@ async def _signed(scope, receive, send, method, q):
         store.put_bytes(f"up:{body['u']}:p{part}", raw)
         await _send(send, 200, {"ok": True, "part": part, "bytes": len(raw)})
         return
-    if body.get("m") == "get" and method == "GET":
-        data = store.get_bytes(body["k"])
-        if data is None:
-            await _send(send, 404, {"error": "파일이 만료됐습니다 — doc_build를 다시 부르세요"})
-            return
-        p = int(body.get("p") or 0)
-        chunk = data[p * PART:(p + 1) * PART]
-        ext = body["n"].rsplit(".", 1)[-1]
+    if body.get("m") in ("get", "getup") and method == "GET":
+        # 1.7.25: 조각 수(c)가 적힌 주소는 &part=N으로 조각을 고른다(응답 머리 x-parts = 조각 수). getup = 올려 둔 원본(doc_link)
+        try:
+            p = int((q.get("part") or [body.get("p") or 0])[0])
+        except (TypeError, ValueError):
+            p = 0
+        if body["m"] == "getup":
+            chunk = store.get_bytes(f"up:{body['u']}:p{p}") if 0 <= p < 64 else None
+            if chunk is None:
+                await _send(send, 404, {"error": "올린 파일이 지워졌습니다(보관 시간이 지났거나 번역 문서로 열림) — doc_link를 다시 부르거나 파일을 다시 올리세요"})
+                return
+        else:
+            data = store.get_bytes(body["k"])
+            if data is None:
+                await _send(send, 404, {"error": "파일이 만료됐습니다 — doc_build를 다시 부르세요"})
+                return
+            chunk = data[p * PART:(p + 1) * PART]
+        ext = body["n"].rsplit(".", 1)[-1].lower()
         disp = f"attachment; filename=\"file.{ext}\"; filename*=UTF-8''{quote(body['n'])}"
-        await send({"type": "http.response.start", "status": 200, "headers": [
-            (b"content-type", CTYPE.get(ext, "application/octet-stream").encode()),
-            (b"content-disposition", disp.encode()), (b"cache-control", b"private, no-store")]})
+        hs = [(b"content-type", CTYPE.get(ext, "application/octet-stream").encode()),
+              (b"content-disposition", disp.encode()), (b"cache-control", b"private, no-store")]
+        if body.get("c"):
+            hs.append((b"x-parts", str(int(body["c"])).encode()))
+        await send({"type": "http.response.start", "status": 200, "headers": hs})
         await send({"type": "http.response.body", "body": chunk})
         return
     await _send(send, 405, {"error": "이 주소에 맞지 않는 요청입니다"})
