@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.19"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.20"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -588,6 +588,8 @@ def t_segments(a):
         row = {"id": s["id"], "kind": KIND_NOTE.get(s["kind"], s["kind"]), "text": s["text"]}
         if cjk_main and not s.get("ocr") and not _CJK.search(s["text"]) and len(_LAT.findall(s["text"])) >= 12:
             row["other_lang"] = "영어 — 같은 내용의 원어 덩어리가 따로 있는지 보고, 있으면 원문 그대로 넣는다"
+        if (s.get("ocr") or {}).get("partial"):
+            row["partial"] = "인식이 이 칸 글의 일부만 읽었다 — doc_preview(focus=figures)로 원문 그림을 보고 빠진 글까지 번역해 넣는다(칸 안은 통째로 지우고 쓴다)"
         if s.get("page"):
             row["page"] = s["page"]
         if a.get("detail"):

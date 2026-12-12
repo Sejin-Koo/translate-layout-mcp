@@ -599,6 +599,75 @@ def _wall_split(a, lines, fx, fy):
     return out
 
 
+def _box_merge(a, L, groups, W, H) -> None:
+    """1.7.20: 그림 속 네모 칸(위아래 가로선·좌우 세로선)마다, 칸 안 글자 잉크의 대부분이 인식 줄 자리에 있으면 그 칸의 줄을 한 덩어리로
+    묶고 칸 안쪽 전체를 도형으로 잡는다 — 번역문을 넣을 때 칸 안쪽을 통째로 지우므로 인식이 빠뜨린 글자('の' 등)가 남지 않는다.
+    한 칸의 글이 두세 덩어리로 갈려 'による'·'される' 같은 원문 조각이 남았다(2026-12-12 일본어 논문 그림 1 — 34칸 중 10칸).
+    칸 안에 인식 못 한 글이 많으면(범례의 '過剰結線'처럼) 묶지 않는다 — 통째로 지우면 그 글이 사라진다."""
+    try:
+        from . import rects as _rects
+        gray = a[:, :, :3].astype(np.float32).mean(axis=2)
+        dark = gray < 170
+        for x0, y0, x1, y1 in _rects.find_rects(gray):
+            if (x1 - x0) > 0.8 * W and (y1 - y0) > 0.8 * H:
+                continue  # 그림 틀
+            inside = [x for x in L if x0 <= (x["box"][0] + x["box"][2]) / 2 <= x1 and y0 <= (x["box"][1] + x["box"][3]) / 2 <= y1]
+            if not inside:
+                continue
+            ids = {id(x) for x in inside}
+            gs = [g for g in groups if any(id(i) in ids for i in g["items"])]
+            if any(any(id(i) not in ids for i in g["items"]) for g in gs):
+                continue  # 칸 밖 줄과 묶인 덩어리는 건드리지 않는다
+            t = max(2, int(round(0.004 * max(W, H))))
+            ix0, iy0, ix1, iy1 = x0 + t, y0 + t, x1 - t, y1 - t
+            if ix1 - ix0 < 4 or iy1 - iy0 < 3:
+                continue
+            sub = dark[iy0:iy1, ix0:ix1].copy()
+            sub[sub.mean(axis=1) > 0.6, :] = False  # 칸을 가로지르는 선
+            sub[:, sub.mean(axis=0) > 0.6] = False
+            tot = int(sub.sum())
+            if tot == 0:
+                continue
+            cov = np.zeros(sub.shape, bool)
+            base = np.zeros(sub.shape, bool)
+            for x in inside:
+                b = x["box"]
+                h = max(2.0, b[3] - b[1])
+                m = 0.35 * h
+                ya, yb = max(0, int(b[1] - m) - iy0), max(0, int(np.ceil(b[3] + m)) - iy0)
+                xa, xb = max(0, int(b[0] - m) - ix0), max(0, int(np.ceil(b[2] + m)) - ix0)
+                base[ya:yb, xa:xb] = True
+                # 같은 줄 높이에서 인식이 빠뜨린 글자(글자 높이만큼 잉크가 찬 세로줄)가 이어지면 그 줄의 글로 본다 — 선(한두 화소)은 아니다
+                band = sub[max(0, int(b[1]) - iy0):max(0, int(np.ceil(b[3])) - iy0), :]
+                if band.size:
+                    tc = band.sum(axis=0) >= max(2, 0.2 * h)
+                    gap = int(1.2 * h)
+                    for step, start in ((1, xb), (-1, xa - 1)):
+                        xx, miss, last = start, 0, None
+                        while 0 <= xx < sub.shape[1] and miss <= gap:
+                            if tc[xx]:
+                                last, miss = xx, 0
+                            else:
+                                miss += 1
+                            xx += step
+                        if last is not None:
+                            lo, hi = (xb, last + 1) if step == 1 else (last, xa)
+                            cov[ya:yb, lo:hi] = True
+                cov[ya:yb, xa:xb] = True
+            if (sub & cov).sum() < 0.8 * tot:
+                continue
+            got = (sub & base).sum()
+            partial = (sub & cov).sum() - got > 0.15 * tot  # 인식이 칸 글의 일부만 읽음
+            for g in gs:
+                groups.remove(g)
+            c = (ix0, iy0, ix1, iy1, "rect")
+            for x in inside:
+                x["cont"] = c
+            groups.append({"cont": c, "items": inside, "partial": bool(partial)})
+    except Exception:  # noqa: BLE001
+        return
+
+
 def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
     """그림 속 글자 → 덩어리. 같은 도형(테두리 상자·원) 안의 줄은 한 덩어리로 묶고 도형 안쪽 전체를 자리로 쓴다."""
     a = figtext.to_array(pix)
@@ -687,6 +756,7 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
             for x in sub:
                 x["cont"] = nc
             groups.append({"cont": nc, "items": sub})
+    _box_merge(a, L, groups, W, H)
     loose = [x for x in L if not x["cont"]]
     by_id = {id(x["l"]): x for x in loose}
     for g in _group([x["l"] for x in loose], True):
@@ -751,6 +821,8 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
                                                                                           w["bbox"]["x1"] * fx, w["bbox"]["y1"] * fy))]]
                                        for x in it for w in (x["l"].get("words") or []) if w.get("bbox")][:60],
                              **({"shape": [round(v, 2) for v in to_page(c[:4])]} if c and c[4] == "rect" else {})}})
+        if g.get("partial"):  # 1.7.20: 인식이 칸 글의 일부만 읽음 — 번역할 때 원문 그림(doc_preview)으로 빠진 글을 채운다
+            segs[-1]["ocr"]["partial"] = True
     # 크기: 대표 크기와 가까운 것만 맞춘다(제목처럼 확실히 큰 글은 그대로). 0.5pt 단위로
     if segs:
         sizes = sorted(x["size"] for x in segs for _ in range(max(1, x["chars"] // 10)))
