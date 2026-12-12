@@ -917,10 +917,34 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
         lst = _fig_list(it) if c else None
         if lst and align != "center":  # 1.7.24: 가운데 맞춘 목록(선정 기준 상자)은 가운데 그대로
             align = "left"
+        frot = 0
+        if len(it) == 1 and not c:
+            # 1.8.2: 세로로 놓인 한 줄(축 이름 'user'·'user cluster' 같은 90도 돌린 글, 행렬의 세로로 쌓은 기호 'ABCDEFGH')을
+            # 가로 글로 보고 상자 높이로 크기를 잡아, 돌린 글은 작게 가로로 다시 쓰이고 쌓은 기호는 39pt가 됐다(2026-12-12 답변 비교 40).
+            # 돌린 글은 방향을 붙이고 상자 폭(글자 높이)으로 크기를 잡는다. 쌓은 글은 폭으로 크기를 잡아 번역문도 한 글자씩 쌓이게 한다.
+            bw, bh = ub[2] - ub[0], ub[3] - ub[1]
+            t0 = it[0]["l"]["text"].strip()
+            nch = len(re.sub(r"\s", "", t0))
+            if bh > 2.2 * bw and nch >= 2:
+                lr = int(it[0]["l"].get("rot") or 0) % 360
+                ws = [w for w in (it[0]["l"].get("words") or []) if w.get("bbox")]
+                cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]", t0))
+                if lr in (90, 270):
+                    frot = lr
+                elif not cjk and bh / (nch * max(bw, 0.1)) < 1.3:
+                    frot = 270 if len(ws) >= 2 and ws[0]["bbox"]["y0"] < ws[-1]["bbox"]["y0"] else 90
+                size = max(4.0, _em(t0, bw * sx))
+                if frot:
+                    e = 0.25 * bh
+                    room = (max(0, ub[0] - 0.3 * bw), max(0, ub[1] - e), min(W, ub[2] + 0.3 * bw), min(H, ub[3] + e))
+                    align = "center"
+                else:
+                    room = (ub[0], ub[1], ub[2], ub[3])
+                    align = "center"
         text = (lst or _join(x["l"]["text"] for x in it)).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         conf = round(statistics.mean(x["l"].get("conf") or 0 for x in it))
         n += 1
-        segs.append({"id": f"p{pno + 1}-o{n}", "page": pno + 1, "kind": kind, "rot": 0, "translate": True,
+        segs.append({"id": f"p{pno + 1}-o{n}", "page": pno + 1, "kind": kind, "rot": ((frot + page.rotation) % 360) if frot else 0, "translate": True,
                      "bbox": [round(v, 2) for v in to_page(ub)], "size": size, "color": figtext.hexc(main["fg"]),
                      "bold": bool(bold), "italic": False, "lh": None, "align": align, "colors": {}, "text": text,
                      "chars": len(text),

@@ -45,10 +45,17 @@ def runs(text: str, colors: dict, base_color: str):
 def _layout(data: bytes, segs, tr, target_lang, dpi):
     doc = pdfx.open_doc(data)
     pl = pdfx.plan(doc, segs, tr, target_lang, all_text=True)
+    # 1.8.2: 그림 속 인식 글 중 번역하지 않은(원문 그대로 둔) 것은 PDF처럼 그림 화소를 그대로 둔다 — 전에는 Word·PPT에서
+    # 지우고 인식 상자 높이로 다시 써서, 세로로 쌓인 행렬 기호('ABCDEFGH')가 39pt 글상자로 그림을 덮었다(2026-12-12 답변 비교 40)
+    keep = {s["id"] for s in segs if s.get("ocr") and s.get("kind") == "figure_text"
+            and not (s["id"] in tr and pdfx._norm(tr[s["id"]]) != pdfx._norm(s["text"]))}
+    if keep:
+        for pno in pl:
+            pl[pno] = [r for r in pl[pno] if r["seg"]["id"] not in keep]
     pdfx.measure(doc, pl)
     arch0 = pdfx.font_archive(pl)
     pdfx.fit_ocr(doc, pl, arch0)  # 그림 속 글: 같은 크기끼리 비율 맞추기·도형 안 위아래 가운데
-    bgs = pdfx.page_backgrounds(data, dpi=dpi, segs=segs)
+    bgs = pdfx.page_backgrounds(data, dpi=dpi, segs=[s for s in segs if s["id"] not in keep])
     pages = []
     for pno, page in enumerate(doc):
         m = page.rotation_matrix
@@ -61,6 +68,8 @@ def _layout(data: bytes, segs, tr, target_lang, dpi):
                 pass
             rot = (s.get("rot", 0) - page.rotation) % 360
             text = tr.get(s["id"]) if r["changed"] else s["text"]
+            if s.get("ocr") and not str(text or "").strip():  # 일부러 비운 인식 글(덧쓰기로 대신함)은 글상자를 만들지 않는다
+                continue
             rows.append({"id": s["id"], "rect": rect, "rot": rot, "size": round(max(4, s["size"] * r.get("scale", 1)) * 2) / 2,
                          "align": s["align"], "bold": s["bold"], "italic": s["italic"], "lh": s.get("lh"),
                          "paras": runs(text, s.get("colors", {}), s["color"]), "color": s["color"].lstrip("#"),
@@ -208,7 +217,7 @@ def _anchor(rid_or_none, idx, x, y, w, h, inner, behind, rot=0, name="s"):
          f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr>'
          f'<wps:txbx><w:txbxContent>{inner}</w:txbxContent></wps:txbx>'
          f'<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t" anchorCtr="0">'
-         f'<a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic>')
+         f'{"<a:noAutofit/>" if behind else "<a:spAutoFit/>"}</wps:bodyPr></wps:wsp></a:graphicData></a:graphic>')
     return (f'<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>{common}{g}</wp:anchor></w:drawing>'
             f'</mc:Choice></mc:AlternateContent></w:r>')
 
