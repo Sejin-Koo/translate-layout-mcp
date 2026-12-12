@@ -1527,6 +1527,13 @@ def _css(s, size: float | None = None) -> str:
         f"{'text-indent:' + str(s['indent']) + 'pt;' if s.get('indent') else ''}}}")
 
 
+def _code_label(t: str) -> bool:
+    """1.8.5: 한두 글자 기호(행렬 행 기호 'D'·'G', 'II', 'a)')는 번역하지 않으면 이웃 크기에 맞춰 다시 쓰지 않는다 —
+    다시 쓰면 원래 그림 글꼴과 달라지고 작아졌다(2026-12-12 답변 비교 40 — 행 기호 D·G·I·E)."""
+    p = re.sub(r"[\s()\[\].,:;\-–]", "", plain(t or ""))
+    return 0 < len(p) <= 3 and not re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]", p)
+
+
 def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all_text: bool = False) -> dict:
     """쪽마다 넣을 글과 자리. all_text=True면 번역이 없거나 원문과 같은 덩어리도 원문으로 넣는다(Word·PPT용)."""
     keep_words = target_lang.lower().startswith("ko")
@@ -1547,7 +1554,7 @@ def plan(doc, segs: list[dict], tr: dict[str, str], target_lang: str = "ko", all
             t = tr.get(s["id"])
             changed = t is not None and _norm(t) != _norm(s["text"])
             if not changed and not all_text:
-                if s.get("kind") == "figure_text" and s.get("ocr", {}).get("room"):
+                if s.get("kind") == "figure_text" and s.get("ocr", {}).get("room") and not _code_label(s["text"]):
                     # 1.4.0: 번역이 원문과 같은 그림 글('PI3K → Akt')도 후보로 — 이웃 글상자가 함께 줄어들면 같은 크기로 다시 써서
                     # 그것만 원래 크기로 남아 커 보이지 않게(fit_ocr이 쓸지 정한다)
                     rows.append({"seg": s, "room": _room(s, items, page.cropbox, imgs, vl), "css": _css(s), "changed": False, "same": True,
