@@ -40,7 +40,12 @@ def find_rects(gray, minw=20, minh=8, dark=170):
     # 큰 상자 안에 작은 상자가 있으면 둘 다 둔다(노드 vs 그림 틀); 거의 같은 것은 하나로
     res = []
     for r in sorted(out, key=lambda r: (r[2] - r[0]) * (r[3] - r[1])):
-        if any(abs(r[0] - q[0]) <= 3 and abs(r[1] - q[1]) <= 3 and abs(r[2] - q[2]) <= 3 and abs(r[3] - q[3]) <= 3 for q in res):
+        def iou(p, q):
+            ix = max(0, min(p[2], q[2]) - max(p[0], q[0]))
+            iy = max(0, min(p[3], q[3]) - max(p[1], q[1]))
+            u = (p[2] - p[0]) * (p[3] - p[1]) + (q[2] - q[0]) * (q[3] - q[1]) - ix * iy
+            return ix * iy / u if u else 0
+        if any(iou(r, q) > 0.6 for q in res):  # 둥근 상자·두꺼운 테두리는 안팎 선으로 여러 번 잡힌다
             continue
         res.append(r)
     return res

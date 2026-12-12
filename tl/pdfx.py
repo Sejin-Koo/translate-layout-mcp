@@ -1754,7 +1754,8 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
                     # 1.7.3: 바탕색은 도형 안쪽에서(inner) — 둘레까지 넓혀 재면 도형 밖 흰 바탕이 잡혀, 색칠한 도형 안이 흰색으로 지워지고
                     # 도형 색 가로줄만 남았다(2026-12-10 영어 논문 그림 5 분홍·파랑·노랑 상자)
                     figtext.erase(a, ((rm.x0 - bb.x0) * kx + ins, (rm.y0 - bb.y0) * ky + ins,
-                                      (rm.x1 - bb.x0) * kx - ins, (rm.y1 - bb.y0) * ky - ins), pad=0, inner=True)
+                                      (rm.x1 - bb.x0) * kx - ins, (rm.y1 - bb.y0) * ky - ins), pad=0, inner=True,
+                                  text_h=(s["size"] * 1.6 * ky if s["ocr"].get("engine") == "patch" else None))
             done.add(s["id"])
             arrays.setdefault("_dirty", set()).add(x)
     for x in arrays.get("_dirty", set()):  # 그림 흐름을 제자리에서 바꾼다(replace_image는 같은 그림을 두 벌 남겨 파일이 커짐)
@@ -1903,6 +1904,8 @@ def build(data: bytes, segs: list[dict], tr: dict[str, str], target_lang: str = 
                 spare, scale = page.insert_htmlbox(r["room"], r["html"], css=r["css"], archive=arch,
                                                    scale_low=0, rotate=r["seg"].get("rot", 0))
             report["placed"] += 1
+            if not plain(r["html"]).strip():  # 1.7.19: 일부러 비운 덩어리(덧쓰기로 대신함)는 자리·겹침 점검에 넣지 않는다
+                continue
             room = pymupdf.Rect(r["room"])
             if not r["seg"].get("rot") and spare > 0:
                 room.y1 = max(room.y0 + 1, room.y1 - spare)
