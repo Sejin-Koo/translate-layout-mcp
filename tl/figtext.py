@@ -414,7 +414,9 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
         m &= ~(r2 & ~tight)
         crossing = bool((rk & tight).any())
     # 1.7.3: 글 상자를 지나는 가는 곡선·화살표는 남긴다(곧은 선은 위 '긴 선'이 지킨다)
-    cv = _curves(big, (oy, oy + m.shape[0], ox, ox + m.shape[1])) if crossing else None
+    # 1.7.23: 곧은 선(테두리)은 빼고 본다 — 테두리에 닿은 글자가 테두리와 한 덩어리가 되어 '곡선'으로 남았다(칸 안쪽 지우기를
+    # 글자 높이 기준으로 바꾼 뒤 임상 논문 흐름도 'Allocated'가 남음)
+    cv = _curves(big & ~k2, (oy, oy + m.shape[0], ox, ox + m.shape[1])) if crossing else None
     if cv is not None and cv.any():
         c2 = cv.copy()
         for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
