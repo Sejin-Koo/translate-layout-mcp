@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html as htmllib
 import io
+import math
 import re
 from xml.sax.saxutils import escape as xesc
 
@@ -42,6 +43,22 @@ def runs(text: str, colors: dict, base_color: str):
     return paras
 
 
+def _malgun_k(text) -> float:
+    """1.8.6: Word·PPT 글꼴(맑은 고딕)의 한글은 글자 폭이 1.0em으로 PDF 글꼴(본고딕 0.92em)보다 약 9% 넓다(2026-12-13 Office 화면 실측 —
+    10pt '가' 30자 298pt). PDF 기준으로 맞춘 크기를 그대로 쓰면 Word에서 줄이 더 바뀌어 그림 노드 글이 상자 밖으로 넘치고 본문 글상자가
+    아래 글상자와 겹쳤다(답변 비교 40). 한글 비율만큼 줄이고 2% 여유를 둔다. 라틴·숫자 폭은 두 글꼴이 거의 같다."""
+    t = re.sub(r"<[^>]+>", "", text or "")
+    t = re.sub(r"\s", "", t)
+    if not t:
+        return 1.0
+    nh = len(re.findall(r"[\uac00-\ud7a3\u3130-\u318f]", t))
+    if not nh:
+        return 1.0
+    w_pdf = 0.92 * nh + (len(t) - nh)
+    w_word = 1.0 * nh + (len(t) - nh)
+    return 0.98 * w_pdf / w_word
+
+
 def _layout(data: bytes, segs, tr, target_lang, dpi):
     doc = pdfx.open_doc(data)
     pl = pdfx.plan(doc, segs, tr, target_lang, all_text=True)
@@ -70,7 +87,7 @@ def _layout(data: bytes, segs, tr, target_lang, dpi):
             text = tr.get(s["id"]) if r["changed"] else s["text"]
             if s.get("ocr") and not str(text or "").strip():  # 일부러 비운 인식 글(덧쓰기로 대신함)은 글상자를 만들지 않는다
                 continue
-            rows.append({"id": s["id"], "rect": rect, "rot": rot, "size": round(max(4, s["size"] * r.get("scale", 1)) * 2) / 2,
+            rows.append({"id": s["id"], "rect": rect, "rot": rot, "size": math.floor(max(4, s["size"] * r.get("scale", 1) * _malgun_k(text)) * 2) / 2,
                          "align": s["align"], "bold": s["bold"], "italic": s["italic"], "lh": s.get("lh"),
                          "paras": runs(text, s.get("colors", {}), s["color"]), "color": s["color"].lstrip("#"),
                          "overflow": r.get("spare", 0) < 0})
