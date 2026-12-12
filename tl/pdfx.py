@@ -1697,42 +1697,63 @@ def fit_ocr(doc, pl: dict, arch) -> None:
 
 
 def _row_sizes(page, rs, put) -> None:
-    """1.8.0: 그림 속 글을 같은 줄 이웃 글(눈금 이름·범례처럼 나란한 글)보다 크게 쓰지 않는다. 인식 상자 높이로 크기를 잡아
-    '2022年' 같은 글이 옆 눈금('2024년')보다 크게 들어가 서로 맞닿았다(2026-12-12 중국어 논문 그림 1). 이웃은 같은 그림의
-    다른 인식 글과 쪽에 글자로 있는 글. 줄이기만 하고 키우지는 않는다."""
-    figs = [r for r in rs if r["seg"]["kind"] == "figure_text" and not r["seg"].get("rot", 0) and r.get("changed")]
-    if not figs:
+    """1.8.0: 그림 속 글을 같은 줄의 나란한 글(눈금 이름·범례)과 같은 크기로 맞춘다 — 줄이기만 하고 키우지는 않는다.
+    인식 상자 높이로 크기를 잡아 '2022年'이 옆 눈금('2024년')보다 크게 들어가 서로 맞닿았다(2026-12-12 중국어 논문 그림 1).
+    줄에 쪽의 글자(번역된 글)가 있으면 그 크기를, 인식 글뿐이면 가장 작은 크기(중앙값의 70% 아래로는 내려가지 않음)를 기준으로."""
+    # 짧은 한 줄 글(눈금·범례·값 이름표)만 — 흐름도의 나란한 상자처럼 제목과 본문 크기가 원래 다른 글은 맞추지 않는다
+    figs = [r for r in rs if r["seg"]["kind"] == "figure_text" and not r["seg"].get("rot", 0)
+            and "\n" not in r["seg"]["text"] and len(plain(r["seg"]["text"])) <= 24]
+    if len(figs) < 1:
         return
     try:
-        spans = [(pymupdf.Rect(sp["bbox"]), sp["size"]) for b in page.get_text("dict")["blocks"] for ln in b.get("lines", [])
+        spans = [(pymupdf.Rect(sp["bbox"]), sp["size"], sp["text"]) for b in page.get_text("dict")["blocks"] for ln in b.get("lines", [])
                  if not ln.get("dir") or abs(ln["dir"][1]) < 0.1 for sp in ln["spans"] if sp["text"].strip()]
     except Exception:
         spans = []
-
-    def final(r):
-        return r["seg"]["size"] * (r.get("scale") or 1.0)
-    cand = [(pymupdf.Rect(r["seg"]["bbox"]), final, r) for r in rs if not r["seg"].get("rot", 0)]
+    items = []  # (상자, 크기, row 또는 None(쪽 글자))
     for r in figs:
-        bb = pymupdf.Rect(r["seg"]["bbox"])
-        sz = final(r)
-        cy = (bb.y0 + bb.y1) / 2
-        near = []
-        for ob, f, o in cand:
-            if o is r:
-                continue
-            if abs((ob.y0 + ob.y1) / 2 - cy) < 0.35 * sz and max(ob.x0 - bb.x1, bb.x0 - ob.x1) < 8 * sz:
-                near.append(f(o))
-        for ob, ssz in spans:
-            if abs(ob & bb) > 0.3 * max(1.0, abs(ob)):  # 같은 자리 글(인식 글 아래 숨은 글자 층)은 이웃이 아니다
-                continue
-            if abs((ob.y0 + ob.y1) / 2 - cy) < 0.35 * sz and max(ob.x0 - bb.x1, bb.x0 - ob.x1) < 8 * sz:
-                near.append(ssz)
-        if not near:
+        items.append((pymupdf.Rect(r["seg"]["bbox"]), r["seg"]["size"] * (r.get("scale") or 1.0), r))
+    fb = [x[0] for x in items]
+    for ob, ssz, stx in spans:
+        if len(stx.strip()) > 24:
             continue
-        med = sorted(near)[len(near) // 2]
-        if sz > 1.12 * med:
-            r["css"], (r["spare"], sc) = put(r, med)
-            r["scale"] = med / r["seg"]["size"] * sc
+        if any(abs(ob & b) > 0.3 * max(1.0, abs(ob)) for b in fb):  # 인식 글 아래 숨은 글자 층·같은 자리 글은 빼고
+            continue
+        items.append((ob, ssz, None))
+    n = len(items)
+    par = list(range(n))
+
+    def find(k):
+        while par[k] != k:
+            par[k] = par[par[k]]
+            k = par[k]
+        return k
+    for i in range(n):
+        bi, si, _ = items[i]
+        for j in range(i + 1, n):
+            bj, sj, _ = items[j]
+            sz = max(si, sj)
+            if abs((bi.y0 + bi.y1) / 2 - (bj.y0 + bj.y1) / 2) < 0.35 * sz and max(bj.x0 - bi.x1, bi.x0 - bj.x1) < 8 * sz \
+                    and min(si, sj) > 0.66 * sz:
+                par[find(i)] = find(j)
+    groups: dict = {}
+    for k in range(n):
+        groups.setdefault(find(k), []).append(items[k])
+    for g in groups.values():
+        rows = [x for x in g if x[2] is not None and x[2].get("changed")]
+        if len(g) < 2 or not rows:
+            continue
+        native = sorted(x[1] for x in g if x[2] is None)
+        if native:
+            target = native[len(native) // 2]
+        else:
+            ss = sorted(x[1] for x in g)
+            med = ss[len(ss) // 2]
+            target = ss[0] if ss[0] >= 0.7 * med else med
+        for _, sz, r in rows:
+            if sz > 1.08 * target:
+                r["css"], (r["spare"], sc) = put(r, target)
+                r["scale"] = target / r["seg"]["size"] * sc
 
 
 def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
