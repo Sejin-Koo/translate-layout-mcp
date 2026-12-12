@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.7.18"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.7.19"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -163,7 +163,8 @@ TOOLS = [
                 "text": {"type": "string", "description": "넣을 번역문"}, "source": {"type": "string", "description": "그 자리의 원문(기록용)"},
                 "size": {"type": "number", "description": "글자 크기 pt(기본: 칸 높이에 맞춤)"},
                 "align": {"type": "string", "enum": ["left", "center", "right"]},
-                "color": {"type": "string", "description": "#rrggbb(기본 검정)"}, "bg": {"type": "string", "description": "#rrggbb(기본: 칸 둘레에서 잼)"}}}},
+                "bold": {"type": "boolean", "description": "굵게(원문 글이 굵으면)"},
+                "color": {"type": "string", "description": "#rrggbb(기본: 바탕이 짙으면 흰색, 아니면 검정)"}, "bg": {"type": "string", "description": "#rrggbb(기본: 칸 둘레에서 잼)"}}}},
             "remove": {"type": "array", "items": {"type": "string"}}}},
     },
     {
@@ -623,7 +624,7 @@ def t_put(a):
         tb = tag_balance(txt)
         if tb:
             tagp.append({"id": sid, "problem": tb[:3]})
-        nd = checks.number_diff(by[sid]["text"], txt)
+        nd = checks.number_diff(by[sid]["text"], txt) if txt.strip() else None
         if nd:
             nump.append(dict(id=sid, **nd))
     if good:
@@ -711,7 +712,7 @@ def t_build(a):
     missing = [s["id"] for s in want if s["id"] not in tr]
     nums, tags = [], []
     for s in segs:
-        if s["id"] in tr:
+        if s["id"] in tr and str(tr[s["id"]]).strip():  # 일부러 비운 덩어리는 숫자 점검에서 뺀다(1.7.19)
             nd = checks.number_diff(s["text"], tr[s["id"]])
             if nd:
                 nums.append(dict(id=s["id"], **nd))
@@ -801,9 +802,11 @@ def t_patch(a):
         txt = str(it.get("text") or "")
         size = float(it.get("size") or max(4.0, min(10.0, r.height * 0.55)))
         bg = it.get("bg") or _ring_bg(d0[pg - 1], r)
+        lum = sum(int(bg[i:i + 2], 16) * w for i, w in ((1, 0.299), (3, 0.587), (5, 0.114))) / 255 if len(bg) == 7 else 1.0
+        fg = it.get("color") or ("#ffffff" if lum < 0.5 else "#000000")  # 1.7.19: 짙은 바탕(색 막대)이면 흰 글자
         segs.append({"id": sid, "page": pg, "kind": "figure_text", "rot": 0, "translate": True, "patch": True,
-                     "bbox": [round(v, 2) for v in r], "size": round(size, 1), "color": it.get("color") or "#000000",
-                     "bold": False, "italic": False, "lh": None, "align": it.get("align") or "center", "colors": {},
+                     "bbox": [round(v, 2) for v in r], "size": round(size, 1), "color": fg,
+                     "bold": bool(it.get("bold")), "italic": False, "lh": None, "align": it.get("align") or "center", "colors": {},
                      "text": str(it.get("source") or "(덧쓰기)"), "chars": len(txt),
                      "ocr": {"bg": bg, "conf": 100, "engine": "patch", "lines": [[round(v, 2) for v in r]],
                              "room": [round(v, 2) for v in r], "box": True, "valign": "middle"}})

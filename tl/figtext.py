@@ -321,7 +321,7 @@ def _curves(big: np.ndarray, inner) -> np.ndarray:
     return out
 
 
-def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others=None, inner: bool = False) -> bool:
+def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others=None, inner: bool = False, text_h: float | None = None) -> bool:
     """상자 안의 글자 화소만 둘레 바탕색으로 바꾼다(제자리 수정). 선·도형 테두리는 색이 다르거나 상자 밖까지 곧게 이어져 남는다.
     others: 같은 그림의 다른 글 줄 상자(배열 좌표) — 이웃 글자는 '밖에서 들어온 도형'으로 보지 않는다(1.6.7)."""
     x0, y0, x1, y1 = box
@@ -329,6 +329,8 @@ def erase(a: np.ndarray, box, pad: float = 0.0, vert: bool | None = None, others
     if vert is None:
         vert = (y1 - y0) > 1.5 * (x1 - x0)
     h = max(1.0, (x1 - x0) if vert else (y1 - y0))
+    if text_h:  # 1.7.19: 덧쓰기(칸 전체)는 칸 높이가 아니라 글자 높이로 '긴 선'을 가린다 — 칸이 크면 칸을 지나는 안내선이 짧다고 보아 지워졌다
+        h = max(1.0, min(h, text_h))
     p = max(1.0, pad)
     bx = _clip(a, x0 - p, y0 - p, x1 + p, y1 + p)
     if bx[2] <= bx[0] or bx[3] <= bx[1]:
