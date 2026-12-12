@@ -1755,7 +1755,10 @@ def clean_images(doc, segs: list[dict], ids: set | None = None) -> set:
                     # 도형 색 가로줄만 남았다(2026-12-10 영어 논문 그림 5 분홍·파랑·노랑 상자)
                     figtext.erase(a, ((rm.x0 - bb.x0) * kx + ins, (rm.y0 - bb.y0) * ky + ins,
                                       (rm.x1 - bb.x0) * kx - ins, (rm.y1 - bb.y0) * ky - ins), pad=0, inner=True,
-                                  text_h=(s["size"] * 1.6 * ky if s["ocr"].get("engine") == "patch" else None))
+                                  text_h=(s["size"] * 1.6 * ky if s["ocr"].get("engine") == "patch"
+                                          else 1.3 * ky * max([s["size"]] + [q.height for q in lines])))
+                    # 1.7.23: 모든 칸에서 글자 높이 기준(인식 줄 가운데 가장 큰 높이) — 칸 높이로 재면 칸이 클 때 칸 안의 막대·눈금선을
+                    # '짧은 선'으로 보아 지웠다(2026-12-12 임상 논문 그림 2). 본문 크기로만 재면 더 큰 첫 줄 글자의 세로 획이 선으로 남았다
             done.add(s["id"])
             arrays.setdefault("_dirty", set()).add(x)
     for x in arrays.get("_dirty", set()):  # 그림 흐름을 제자리에서 바꾼다(replace_image는 같은 그림을 두 벌 남겨 파일이 커짐)

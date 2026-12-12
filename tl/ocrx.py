@@ -599,6 +599,85 @@ def _wall_split(a, lines, fx, fy):
     return out
 
 
+DEBUG_CONT = None
+
+
+def _thin_lines(m: np.ndarray, axis: int, th: float) -> np.ndarray:
+    """1.7.23: 칸을 가로지르는 '가는' 선 줄만(연속 두께 th 이하) — 굵은 막대(색칠한 기간 막대)는 선이 아니라 내용이다."""
+    full = m.mean(axis=1 - axis) > 0.6 if m.size else np.zeros(0, bool)
+    out = np.zeros(full.shape, bool)
+    i, n = 0, len(full)
+    while i < n:
+        if full[i]:
+            j = i
+            while j < n and full[j]:
+                j += 1
+            if j - i <= th:
+                out[i:j] = True
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def _cont_check(a, groups) -> None:
+    """1.7.23: 찾은 도형 안의 잉크 85% 이상이 그 덩어리 글 줄 자리(둘레 포함)에 있어야 글 상자로 본다. 아니면 도형을 버린다(도형 없는 글로 묶음).
+    번역문을 넣을 때 도형 안쪽을 통째로 지우므로, 세로 눈금선·막대 끝이 우연히 네 변을 이룬 큰 네모를 글 상자로 잡으면 그 안의
+    막대·눈금·체크 표시가 함께 지워졌다(2026-12-12 영어 임상 논문 그림 2 일정표 — 'months' 한 낱말이 오른쪽 막대 영역 전체를,
+    '6 weeks ✓'가 표 머리칸과 아래 체크 칸을 지움)."""
+    H, W = a.shape[:2]
+    for g in list(groups):
+        c = g.get("cont")
+        if not c or g.get("checked"):
+            continue
+        x0, y0, x1, y1 = [int(round(v)) for v in c[:4]]
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+        if x1 - x0 < 4 or y1 - y0 < 3:
+            continue
+        it = g["items"]
+        lh = statistics.median(x["box"][3] - x["box"][1] for x in it)
+        th = max(3.0, 0.25 * lh)
+        if c[4] != "rect":  # 둥근 도형이라고 본 것 안에서 줄 사이가 크게 떨어졌으면(표 머리칸 글과 아래 칸 체크 표시) 도형이 아니다
+            ys = sorted(it, key=lambda x: x["box"][1])
+            if any(q["box"][1] - p["box"][3] > 2.5 * lh for p, q in zip(ys, ys[1:])):
+                groups.remove(g)
+                for x in it:
+                    x["cont"] = None
+                continue
+        bg = np.asarray(it[0]["bg"], float)
+        sub = np.abs(a[y0:y1, x0:x1, :3].astype(float) - bg).sum(axis=-1) > 60
+        if not sub.size:
+            continue
+        if c[4] != "rect":  # 원·둥근 도형은 타원 안쪽(반지름 90%)만 본다 — 네 귀퉁이는 도형 밖
+            yy, xx = np.ogrid[:sub.shape[0], :sub.shape[1]]
+            ry, rx = max(1.0, sub.shape[0] / 2), max(1.0, sub.shape[1] / 2)
+            sub &= ((yy + 0.5 - ry) / ry) ** 2 + ((xx + 0.5 - rx) / rx) ** 2 <= 0.81
+        e = max(2, int(th))  # 테두리 바로 안쪽 띠는 보지 않는다(테두리 번짐)
+        sub[:e, :] = False
+        sub[-e:, :] = False
+        sub[:, :e] = False
+        sub[:, -e:] = False
+        sub[_thin_lines(sub, 0, th), :] = False
+        sub[:, _thin_lines(sub, 1, th)] = False
+        tot = int(sub.sum())
+        if tot < 20:
+            continue
+        cov = np.zeros(sub.shape, bool)
+        for x in it:
+            b = x["box"]
+            h = max(2.0, b[3] - b[1])
+            ya, yb = max(0, int(b[1] - 0.5 * h) - y0), max(0, int(np.ceil(b[3] + 0.5 * h)) - y0)
+            xa, xb = max(0, int(b[0] - 1.5 * h) - x0), max(0, int(np.ceil(b[2] + 1.5 * h)) - x0)
+            cov[ya:yb, xa:xb] = True
+        if DEBUG_CONT is not None:
+            DEBUG_CONT.append(([round(v) for v in c[:4]], c[4], tot, int((sub & cov).sum()), [x["l"]["text"][:20] for x in it]))
+        if (sub & cov).sum() >= 0.85 * tot:
+            continue
+        groups.remove(g)
+        for x in it:
+            x["cont"] = None
+
+
 def _box_merge(a, L, groups, W, H) -> None:
     """1.7.20: 그림 속 네모 칸(위아래 가로선·좌우 세로선)마다, 칸 안 글자 잉크의 대부분이 인식 줄 자리에 있으면 그 칸의 줄을 한 덩어리로
     묶고 칸 안쪽 전체를 도형으로 잡는다 — 번역문을 넣을 때 칸 안쪽을 통째로 지우므로 인식이 빠뜨린 글자('の' 등)가 남지 않는다.
@@ -767,6 +846,7 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
             for x in sub:
                 x["cont"] = nc
             groups.append({"cont": nc, "items": sub})
+    _cont_check(a, groups)
     _box_merge(a, L, groups, W, H)
     loose = [x for x in L if not x["cont"]]
     by_id = {id(x["l"]): x for x in loose}
