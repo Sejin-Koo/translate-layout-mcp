@@ -918,6 +918,7 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
         if lst and align != "center":  # 1.7.24: 가운데 맞춘 목록(선정 기준 상자)은 가운데 그대로
             align = "left"
         frot = 0
+        stacked = False
         if len(it) == 1 and not c:
             # 1.8.2: 세로로 놓인 한 줄(축 이름 'user'·'user cluster' 같은 90도 돌린 글, 행렬의 세로로 쌓은 기호 'ABCDEFGH')을
             # 가로 글로 보고 상자 높이로 크기를 잡아, 돌린 글은 작게 가로로 다시 쓰이고 쌓은 기호는 39pt가 됐다(2026-12-12 답변 비교 40).
@@ -939,6 +940,7 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
                     room = (max(0, ub[0] - 0.3 * bw), max(0, ub[1] - e), min(W, ub[2] + 0.3 * bw), min(H, ub[3] + e))
                     align = "center"
                 else:
+                    stacked = True
                     room = (ub[0], ub[1], ub[2], ub[3])
                     align = "center"
         text = (lst or _join(x["l"]["text"] for x in it)).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -956,6 +958,8 @@ def _figure_segments(page, pno, layout, clip, pix, kind, lines, start_n):
                                                                                           w["bbox"]["x1"] * fx, w["bbox"]["y1"] * fy))]]
                                        for x in it for w in (x["l"].get("words") or []) if w.get("bbox")][:60],
                              **({"shape": [round(v, 2) for v in to_page(c[:4])]} if c and c[4] == "rect" else {})}})
+        if stacked:  # 1.8.3: 쌓은 글은 자리(room)를 두지 않는다 — 번역하지 않으면 이웃 글 크기 맞추기에서 다시 쓰지 않고 그림 그대로 둔다
+            segs[-1]["ocr"].pop("room", None)  # (자리가 있으면 '같은 글 다시 쓰기' 후보가 되어 지우고 작게 다시 써, 옆 열 번호까지 지워졌다)
         if g.get("partial"):  # 1.7.20: 인식이 칸 글의 일부만 읽음 — 번역할 때 원문 그림(doc_preview)으로 빠진 글을 채운다
             segs[-1]["ocr"]["partial"] = True
     # 크기: 대표 크기와 가까운 것만 맞춘다(제목처럼 확실히 큰 글은 그대로). 0.5pt 단위로
