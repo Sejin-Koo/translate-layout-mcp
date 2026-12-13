@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tl import checks, hwpx, mail, ooxml, pdfx, store  # noqa: E402
+from tl import checks, hwpx, imgcount, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
 SERVER = {"name": "translate-layout-mcp", "version": "1.8.8"}
@@ -1443,6 +1443,10 @@ async def app(scope, receive, send):
         await _send(send, 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
         return
     out = [handle_rpc(m) for m in msgs if "id" in m and m.get("method")]
+    try:
+        imgcount.record(_label(gk), msgs, out)
+    except Exception as e:  # noqa: BLE001
+        print(f"[img] 집계 오류: {e}", flush=True)
     if not out:
         await _send(send, 202, None)
         return
