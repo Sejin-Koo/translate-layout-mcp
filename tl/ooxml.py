@@ -217,6 +217,12 @@ def _group_markup(kind, runs):
         styles[st] += len(t.strip())
         texts.append((st, t, r))
     base = styles.most_common(1)[0][0] if styles else (False, False, "", "", "")
+    # 1.8.9: 굵게·기울임은 글이 있는 모든 조각이 그럴 때만 덩어리 기본으로 본다 — 많은 쪽을 기본으로 삼으면
+    # 기울인 문장이 더 긴 문단('Network outages … . <기울인 긴 문장>')에서 기울이지 않은 조각을 표시할 태그가 없어
+    # 번역본 문단 전체가 기울어졌다(답변 비교 시험 41)
+    vis = [st for st, t, _r in texts if st is not None and t.strip()]
+    if vis:
+        base = (base[0] and all(v[0] for v in vis), base[1] and all(v[1] for v in vis)) + tuple(base[2:])
     colors, ckey, out = {}, {}, []
     for st, t, r in texts:
         if st is None or (not t.strip() and not ("\t" in t and st[4] != base[4])):
@@ -305,7 +311,25 @@ def extract(data: bytes, kind: str) -> dict:
 
 # ---- 다시 쓰기 ----
 
-def _new_runs(kind, proto, text, colors, target_ko):
+def _strip_bi(kind, rp, base):
+    """바탕 조각의 굵게·기울임 중 덩어리 기본이 아닌 것을 뺀다(번역문의 <b>·<i> 표시로만 되살림 — 1.8.9)."""
+    if rp is None or base is None:
+        return rp
+    if kind == "pptx":
+        for flag, attr in ((base[0], "b"), (base[1], "i")):
+            if not flag and attr in rp.attrib:
+                del rp.attrib[attr]
+        return rp
+    ns = _ns(kind)
+    for flag, tags in ((base[0], ("b", "bCs")), (base[1], ("i", "iCs"))):
+        if not flag:
+            for tg in tags:
+                for e in rp.findall(f"{{{ns}}}{tg}"):
+                    rp.remove(e)
+    return rp
+
+
+def _new_runs(kind, proto, text, colors, target_ko, base=None):
     """번역문(표시 태그) → 원래 첫 조각의 서식을 바탕으로 만든 조각들."""
     ns = _ns(kind)
     out = []
@@ -346,7 +370,7 @@ def _new_runs(kind, proto, text, colors, target_ko):
                 ccol = top.get("color", "")
             else:
                 rp = proto.find(f"{{{ns}}}rPr")
-                rp = copy.deepcopy(rp) if rp is not None else None
+                rp = _strip_bi(kind, copy.deepcopy(rp), base) if rp is not None else None
                 ccol = top
             r_style = (st["b"] > 0, st["i"] > 0, "sup" if st["sup"] else ("sub" if st["sub"] else ""), ccol)
             rp = _apply_style(kind, rp, r_style, target_ko)
@@ -482,7 +506,7 @@ def _replace(kind, runs, text, colors, target_ko):
     proto = next((r for r in rr if _run_style(kind, r) == base), rr[0] if rr else runs[0])
     parent = proto.getparent()
     pos = parent.index(runs[0])
-    new = _new_runs(kind, proto, text, colors, target_ko)
+    new = _new_runs(kind, proto, text, colors, target_ko, base)
     for r in runs:
         r.getparent().remove(r)
     for k, r in enumerate(new):
