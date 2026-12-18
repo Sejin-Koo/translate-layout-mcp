@@ -205,6 +205,23 @@ def _fx_names(kind, runs) -> set:
     return out
 
 
+def _bi_spread(kind, runs) -> dict:
+    """굵게·기울임이 덩어리 글자의 어느 만큼에 걸렸는지 — 'none'·'some'·'all'(점검용, 1.8.10)."""
+    tot, bi = 0, [0, 0]
+    for r in runs:
+        if etree.QName(r).localname != "r":
+            continue
+        t = (_run_text(kind, r) or "").strip()
+        if not t:
+            continue
+        st = _run_style(kind, r)
+        tot += len(t)
+        bi[0] += len(t) if st[0] else 0
+        bi[1] += len(t) if st[1] else 0
+    lab = lambda n: "none" if n == 0 else ("all" if n >= tot else "some")
+    return {"굵게": lab(bi[0]), "기울임": lab(bi[1])} if tot else {}
+
+
 def _group_markup(kind, runs):
     styles = Counter()
     texts = []
@@ -482,9 +499,20 @@ def build(data: bytes, kind: str, tr: dict[str, str], target_lang: str = "ko") -
                         report["same_as_source"] += 1
                         continue
                     src_fx = _fx_names(kind, runs)
+                    src_bi = _bi_spread(kind, runs)
                     new = _replace(kind, runs, tr[uid], colors, target_ko)
                     report["placed"] += 1
                     lost = src_fx - _fx_names(kind, new or [])
+                    if new:
+                        # 1.8.10: 굵게·기울임 범위 — 원문 일부만이던 것이 번역문 전체로 번지거나 사라지면 알린다
+                        # (전에는 밑줄 등만 보아 문단 전체가 기울어진 것을 '서식 손실 없음'으로 넘겼다 — 답변 비교 시험 41)
+                        new_bi = _bi_spread(kind, new)
+                        for k, v in src_bi.items():
+                            w = new_bi.get(k, "none")
+                            if v == "some" and w == "all":
+                                lost |= {f"{k} 범위(일부 → 전체로 번짐)"}
+                            elif v != "none" and w == "none":
+                                lost |= {k}
                     if lost:  # 원문 조각의 밑줄 등이 번역문에서 사라짐(<cN> 태그를 빼고 넣은 경우 등) — 1.6.2
                         report.setdefault("format_lost", []).append({"id": uid, "lost": sorted(lost)})
                 raw = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
