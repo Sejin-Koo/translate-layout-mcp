@@ -557,6 +557,10 @@ def _make_seg(lines, sid, pno, kind_hint, img_rects, bbox=None) -> dict | None:
         cnt[_style(sp)] += len(sp["text"].strip())
     base = cnt.most_common(1)[0][0]
     size, color, bold, ital, _ = base
+    # 1.8.9: 굵게·기울임은 모든 조각이 그럴 때만 기본(많은 쪽을 기본으로 하면 적은 쪽 보통 글자가 굵게·기울게 바뀜)
+    bold = bold and all(_style(sp)[2] for sp in spans)
+    ital = ital and all(_style(sp)[3] for sp in spans)
+    base = (size, color, bold, ital) + tuple(base[4:])
     colors: dict[str, str] = {}
     ckey: dict[int, str] = {}
     fb = pymupdf.Rect()
