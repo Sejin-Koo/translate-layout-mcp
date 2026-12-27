@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tl import checks, hwpx, imgcount, mail, ooxml, pdfx, store  # noqa: E402
 from tl.markup import plain, tag_balance  # noqa: E402
 
-SERVER = {"name": "translate-layout-mcp", "version": "1.8.10"}
+SERVER = {"name": "translate-layout-mcp", "version": "1.8.11"}
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
 GATE_KEYS = [k.strip() for k in os.environ.get("MCP_GATE_KEYS", "").split(",") if k.strip()]
 GATE_MODE = os.environ.get("MCP_GATE_MODE", "observe")
@@ -667,7 +667,9 @@ def t_put(a):
     tr = store.hgetall(f"tr:{doc_id}")
     left = [s for s in segs if s["translate"] and s["kind"] != "header_footer" and s["id"] not in tr]
     _touch(doc_id, m)
+    over = {k: len(v) for k, v in (("unknown_ids", unknown), ("tag_problems", tagp), ("number_mismatch", nump)) if len(v) > 20}
     return {"saved": len(good), "unknown_ids": unknown[:20], "tag_problems": tagp[:20], "number_mismatch": nump[:20],
+            **({"list_totals": over} if over else {}),
             "remaining_segments": len(left), "remaining_chars": sum(s["chars"] for s in left),
             "next": "doc_build(doc_id)" if not left else "doc_segments(doc_id)로 남은 덩어리를 받으세요"}
 
@@ -705,6 +707,7 @@ def t_build(a):
             remap = {p: i + 1 for i, p in enumerate(sel)}
             segs = [dict(s, id=s["id"], page=remap[s["page"]]) for s in segs if s.get("page") in remap]
     files, t0 = [], time.time()
+    list_totals = {}
     lay = None  # Word·PPT를 함께 만들 때 쪽 배치(바탕 그림 그리기가 가장 오래 걸림)를 한 번만 계산(1.5.0)
     first = sel[0] if sel else 1
     for f in fmts:
@@ -717,6 +720,8 @@ def t_build(a):
             m["built_pages"] = sel or list(range(1, (m["pages"] or 0) + 1))  # 1.7.17: doc_preview가 원문 쪽 → 결과 쪽을 찾는다
             report["pdf"] = {"shrunk": len(rep["shrunk"]), "shrunk_ids": [x["id"] for x in rep["shrunk"] if x["scale"] < 0.8][:30],
                              "overflow_ids": rep["overflow"][:30], "overlap_pairs": rep.get("overlap", [])[:30]}
+            list_totals.update(overflow_ids=len(rep["overflow"]), overlap_pairs=len(rep.get("overlap", [])),
+                               shrunk_ids=sum(1 for x in rep["shrunk"] if x["scale"] < 0.8))
             if stage:
                 store.put_bytes(f"stg:{doc_id}:pdf:{first:05d}", out)
                 continue
@@ -738,6 +743,7 @@ def t_build(a):
             if rep.get("format_lost"):
                 # 원문의 밑줄·취소선·형광펜 등이 번역문에서 사라진 덩어리 — 원문의 <cN> 태그를 같은 뜻의 낱말에 둘러 다시 넣으면 되살아난다
                 report["format_lost"] = rep["format_lost"][:30]
+                list_totals["format_lost"] = len(rep["format_lost"])
         else:
             raise ValueError(f"{kind} 원본에서는 {f}를 만들 수 없습니다 — {OUT_FMT.get(kind, kind)}로 만듭니다")
         files.append(_store_out(doc_id, f, f"{stem}.{f}", out))
@@ -765,6 +771,14 @@ def t_build(a):
             if not tr:
                 report["mode"] = ("번역 없이 변환 — PDF는 그림 그대로 두고 보이지 않는 글자 층을 넣어 찾기·복사가 되게, "
                                   "Word·PPT는 인식 글을 고칠 수 있는 글상자로 넣었습니다(인식 오류는 원문 그림과 대조해 고치세요)")
+    # 1.8.11: 목록은 30개(태그 20개)까지만 싣는데 전체 개수가 없어 '30개가 전부'로 읽혔다 — 넘치면 전체 수를 함께 준다
+    tot = {"number_mismatch": len(nums), "tag_problems": len(tags), "missing_ids": len(missing)}
+    for k, n_ in list_totals.items():
+        tot[k] = n_
+    cut = {k: v for k, v in tot.items() if v > (20 if k == "tag_problems" else 30)}
+    if cut:
+        report["list_totals"] = cut
+        report["list_note"] = "점검 목록은 앞부분만 실었습니다 — 전체 개수는 list_totals. 실린 것을 고친 뒤 다시 만들면 나머지가 나옵니다"
     if stage:
         last = sel[-1]
         stg = [x for x in (m.get("stg") or []) if x[0] != first] + [[first, last]]
